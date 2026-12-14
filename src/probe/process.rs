@@ -40,16 +40,25 @@ pub fn same_start(recorded: i64, seen: Option<i64>) -> bool {
 mod imp {
     use super::ProcessInfo;
     use anyhow::{Context, Result};
+    use std::collections::HashMap;
     use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE};
+    use windows::Win32::Security::{
+        GetLengthSid, GetTokenInformation, LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
-    use windows::core::PWSTR;
+    use windows::core::{PCWSTR, PWSTR};
+
+    /// SID（のバイト列）から引いたアカウント名。同じユーザーのプロセスは多いので、
+    /// 1 回の列挙の中で引き直さない（ドメインのアカウントは問い合わせに時間がかかりうる）
+    type Accounts = HashMap<Vec<u8>, Option<String>>;
 
     /// FILETIME（1601-01-01 からの 100ns 単位）と Unix エポックの差
     const FILETIME_UNIX_OFFSET_SECS: i64 = 11_644_473_600;
@@ -76,8 +85,9 @@ mod imp {
         unsafe { Process32FirstW(snapshot.0, &mut entry) }.context("Process32FirstW failed")?;
 
         let mut processes = Vec::new();
+        let mut accounts = Accounts::new();
         loop {
-            processes.push(describe(&entry));
+            processes.push(describe(&entry, &mut accounts));
             match unsafe { Process32NextW(snapshot.0, &mut entry) } {
                 Ok(()) => {}
                 Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
@@ -88,14 +98,14 @@ mod imp {
         Ok(processes)
     }
 
-    fn describe(entry: &PROCESSENTRY32W) -> ProcessInfo {
+    fn describe(entry: &PROCESSENTRY32W, accounts: &mut Accounts) -> ProcessInfo {
         let len = entry
             .szExeFile
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
         let pid = entry.th32ProcessID;
-        // 開けないプロセス（保護プロセスなど）は path / started を諦める
+        // 開けないプロセス（保護プロセスなど）は path / user / started を諦める
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
             .ok()
             .map(Handle);
@@ -106,7 +116,7 @@ mod imp {
             ppid: (pid != 0).then_some(entry.th32ParentProcessID),
             name: String::from_utf16_lossy(&entry.szExeFile[..len]),
             path: handle.as_ref().and_then(|h| image_path(h.0)),
-            user: None,
+            user: handle.as_ref().and_then(|h| user(h.0, accounts)),
             started: created,
             started_at: created.map(|ticks| ticks / 10_000_000 - FILETIME_UNIX_OFFSET_SECS),
             kernel_thread: false,
@@ -128,6 +138,65 @@ mod imp {
         }
         .ok()?;
         Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    /// プロセスのトークンのユーザーを `DOMAIN\name` で返す。他のユーザーのプロセスでは、
+    /// 管理者でないとトークンを開けないことが多い。開けなければ None
+    fn user(process: HANDLE, accounts: &mut Accounts) -> Option<String> {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+        let token = Handle(token);
+        let mut needed = 0u32;
+        // 1 回目は必要な大きさを知るため。ERROR_INSUFFICIENT_BUFFER で失敗するのが正常
+        let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
+        if needed == 0 {
+            return None;
+        }
+        // TOKEN_USER の中のポインタを正しく読めるよう、u64 で並べて確保する
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        }
+        .ok()?;
+        let sid = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() }.User.Sid;
+        let len = unsafe { GetLengthSid(sid) } as usize;
+        let key = unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), len) }.to_vec();
+        accounts
+            .entry(key)
+            .or_insert_with(|| account_name(sid))
+            .clone()
+    }
+
+    fn account_name(sid: PSID) -> Option<String> {
+        let mut name = [0u16; 256];
+        let mut domain = [0u16; 256];
+        let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+        let mut kind = SID_NAME_USE::default();
+        unsafe {
+            LookupAccountSidW(
+                PCWSTR::null(),
+                sid,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut name_len,
+                Some(PWSTR(domain.as_mut_ptr())),
+                &mut domain_len,
+                &mut kind,
+            )
+        }
+        .ok()?;
+        let name = String::from_utf16_lossy(&name[..name_len as usize]);
+        let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
+        Some(if domain.is_empty() {
+            name
+        } else {
+            format!(r"{domain}\{name}")
+        })
     }
 
     /// 作成時刻の FILETIME（1601-01-01 からの 100ns 単位）。丸めずに返す
@@ -386,6 +455,15 @@ mod tests {
 
         let now = chrono::Utc::now().timestamp();
         assert!(me.started.is_some());
+        #[cfg(windows)]
+        assert_eq!(
+            me.user.as_deref().and_then(|u| u.rsplit('\\').next()),
+            std::env::var("USERNAME").ok().as_deref(),
+            "{:?}",
+            me.user
+        );
+        #[cfg(unix)]
+        assert!(me.user.is_some());
         let started = me.started_at.expect("own start time is readable");
         assert!(started <= now + 1 && started > now - 24 * 3600, "{started}");
         assert!(me.ppid.is_some_and(|ppid| ppid != 0));
