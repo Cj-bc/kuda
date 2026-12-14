@@ -56,9 +56,13 @@ mod imp {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    /// SID（のバイト列）から引いたアカウント名。同じユーザーのプロセスは多いので、
-    /// 1 回の列挙の中で引き直さない（ドメインのアカウントは問い合わせに時間がかかりうる）
+    /// SID（のバイト列）から引いたアカウント名。ドメインのアカウントは問い合わせに時間が
+    /// かかりうる（ドメインコントローラに届かないときは秒単位）。1 回の check の中で列挙は
+    /// 何度も行われ（分類、collector の前後、証拠の前後）、間が空くと前後の照合が崩れるので、
+    /// プロセスの間ずっと覚えておく。アカウント名が実行中に変わることは考えない
     type Accounts = HashMap<Vec<u8>, Option<String>>;
+
+    static ACCOUNTS: std::sync::Mutex<Option<Accounts>> = std::sync::Mutex::new(None);
 
     /// FILETIME（1601-01-01 からの 100ns 単位）と Unix エポックの差
     const FILETIME_UNIX_OFFSET_SECS: i64 = 11_644_473_600;
@@ -85,9 +89,11 @@ mod imp {
         unsafe { Process32FirstW(snapshot.0, &mut entry) }.context("Process32FirstW failed")?;
 
         let mut processes = Vec::new();
-        let mut accounts = Accounts::new();
+        // 他のスレッドが引いている途中で panic しても、覚えた名前は使える
+        let mut accounts = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts = accounts.get_or_insert_with(Accounts::new);
         loop {
-            processes.push(describe(&entry, &mut accounts));
+            processes.push(describe(&entry, accounts));
             match unsafe { Process32NextW(snapshot.0, &mut entry) } {
                 Ok(()) => {}
                 Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
