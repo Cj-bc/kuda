@@ -75,16 +75,15 @@ pub fn running(paths: &Paths, processes: &[ProcessInfo]) -> Vec<(u32, i64)> {
         let alive = processes
             .iter()
             .find(|p| p.pid == root.0 && probe::same_start(root.1, p.started));
-        if let Some(process) = alive {
-            if is_kuda(own_path, process.path.as_deref()) {
-                roots.push(root);
-            } else {
-                log::warn!(
-                    "ignoring investigation record {}: PID {} is not kuda",
-                    entry.path().display(),
-                    root.0
-                );
-            }
+        let trusted = alive.is_some_and(|process| is_kuda(own_path, process.path.as_deref()));
+        if trusted {
+            roots.push(root);
+        } else if alive.is_some() && !is_stale(&entry) {
+            log::warn!(
+                "ignoring investigation record {}: PID {} is not kuda",
+                entry.path().display(),
+                root.0
+            );
         } else if is_stale(&entry) {
             // 消せなくても、次の回にまた試す
             let _ = std::fs::remove_file(entry.path());
@@ -263,6 +262,18 @@ mod tests {
         let mut unknown = me(42);
         unknown.path = None;
         assert!(running(&paths, &[unknown, process("/opt/kuda/kuda")]).is_empty());
+
+        // 古くなれば、生きていても kuda でないプロセスの記録は消す（毎回の警告を止める）
+        let record = paths.data_dir.join(format!("{PREFIX}w-7"));
+        let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&record)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+        assert!(check("/tmp/evil").is_empty());
+        assert!(!record.exists());
     }
 
     #[test]
