@@ -491,15 +491,13 @@ mod tests {
 
         let now = chrono::Utc::now().timestamp();
         assert!(me.started.is_some());
-        #[cfg(windows)]
-        assert_eq!(
-            me.user.as_deref().and_then(|u| u.rsplit('\\').next()),
-            std::env::var("USERNAME").ok().as_deref(),
+        // 環境変数のユーザー名とは比べない。サンドボックスなどでは、トークンのユーザーと
+        // 引き継いだ USERNAME が違いうる
+        assert!(
+            me.user.as_deref().is_some_and(|u| !u.is_empty()),
             "{:?}",
             me.user
         );
-        #[cfg(unix)]
-        assert!(me.user.is_some());
         let started = me.started_at.expect("own start time is readable");
         assert!(started <= now + 1 && started > now - 24 * 3600, "{started}");
         assert!(me.ppid.is_some_and(|ppid| ppid != 0));
