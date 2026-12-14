@@ -315,6 +315,13 @@ mod imp {
                 Some((_, name)) => name.clone(),
                 None => uid.to_string(),
             });
+        // stat を読んだ後に終わって PID が再利用されると、上で読んだ実行ファイルやユーザーは
+        // 別のプロセスのものになる。読み終えてから起動時刻を読み直し、変わっていたら捨てる
+        // （列挙の途中で終わったプロセスと同じ扱い）
+        let again = parse_stat_bytes(&fs::read(format!("/proc/{pid}/stat")).ok()?)?;
+        if again.start_ticks != stat.start_ticks {
+            return None;
+        }
         Some(ProcessInfo {
             pid,
             ppid: Some(stat.ppid),
