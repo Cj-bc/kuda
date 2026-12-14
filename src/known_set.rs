@@ -407,12 +407,15 @@ pub fn running<'a>(
                 masquerade,
             });
         entry.members.push(process);
-        // 代表は PID が最小のもの。列挙の順序に結果を依存させない。
-        // deleted は代表のパスから決まる性質なので、代表と一緒に入れ替える
+        // deleted は、どれか 1 つでも削除済みの版なら付ける。代表（PID が最小のもの）だけで
+        // 決めると、collector `processes` の印と、事件の証拠の印が食い違う
+        let deleted = entry.identity.deleted || identity.deleted;
+        // 代表は PID が最小のもの。列挙の順序に結果を依存させない
         if process.pid < entry.process.pid {
             entry.process = process;
             entry.identity = identity;
         }
+        entry.identity.deleted = deleted;
         entry.user_writable |= user_writable;
         entry.masquerade |= masquerade;
     }
@@ -1078,19 +1081,22 @@ mod tests {
         assert_eq!(c.pending[0].process.pid, 20);
     }
 
-    /// 削除済みの旧版と、置き換わった新版が同時に動いているとき、deleted は代表のものになる
+    /// 削除済みの旧版と、置き換わった新版が同時に動いているとき、旧版が代表でなくても
+    /// deleted が付く
     #[test]
-    fn the_representative_decides_the_deleted_flag() {
+    fn any_deleted_member_marks_the_identity() {
         let roots = Roots::new(Os::Linux, &["/home/me"], None);
-        let mut old = proc(10, "tool", Some("/usr/bin/tool"));
-        old.deleted = true;
-        let new = proc(20, "tool", Some("/usr/bin/tool"));
-        for order in [[old.clone(), new.clone()], [new, old]] {
-            let running = running(&order, &[], &[], &roots);
-            let observed: Vec<_> = running.iter().collect();
-            assert_eq!(observed.len(), 1);
-            assert_eq!(observed[0].process.pid, 10);
-            assert!(observed[0].identity.deleted);
+        for old_pid in [10, 20] {
+            let mut old = proc(old_pid, "tool", Some("/usr/bin/tool"));
+            old.deleted = true;
+            let new = proc(30 - old_pid, "tool", Some("/usr/bin/tool"));
+            for order in [[old.clone(), new.clone()], [new, old]] {
+                let running = running(&order, &[], &[], &roots);
+                let observed: Vec<_> = running.iter().collect();
+                assert_eq!(observed.len(), 1);
+                assert_eq!(observed[0].process.pid, 10);
+                assert!(observed[0].identity.deleted);
+            }
         }
     }
 

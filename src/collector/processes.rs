@@ -37,8 +37,8 @@ fn render(running: &Running) -> Value {
     let mut map = Map::new();
     for observed in running.iter() {
         let mut flags = Vec::new();
-        // 代表（PID 最小）だけで決めると、削除済みの版が代表でないときに印が落ちる
-        if observed.members.iter().any(|p| p.deleted) {
+        // 分類と同じく、どれか 1 つでも削除済みなら付く（`known_set::running` が決める）
+        if observed.identity.deleted {
             flags.push("deleted");
         }
         if observed.masquerade {
