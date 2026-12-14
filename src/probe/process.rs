@@ -93,7 +93,7 @@ mod imp {
         let mut accounts = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
         let accounts = accounts.get_or_insert_with(Accounts::new);
         loop {
-            processes.push(describe(&entry, accounts));
+            processes.extend(describe(&entry, accounts));
             match unsafe { Process32NextW(snapshot.0, &mut entry) } {
                 Ok(()) => {}
                 Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
@@ -104,30 +104,45 @@ mod imp {
         Ok(processes)
     }
 
-    fn describe(entry: &PROCESSENTRY32W, accounts: &mut Accounts) -> ProcessInfo {
+    /// 1 件のプロセスを詳しく調べる。スナップショットの後に終わって PID が再利用されていたら
+    /// None（列挙の途中で終わったプロセスと同じ扱い）
+    fn describe(entry: &PROCESSENTRY32W, accounts: &mut Accounts) -> Option<ProcessInfo> {
         let len = entry
             .szExeFile
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
         let pid = entry.th32ProcessID;
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
         // 開けないプロセス（保護プロセスなど）は path / user / started を諦める
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
             .ok()
             .map(Handle);
+        let path = handle.as_ref().and_then(|h| image_path(h.0));
+        // 名前と親はスナップショットから、パスなどは後で開いたハンドルから取る。間に PID が
+        // 再利用されると 2 つのプロセスが混ざり、名前とパスの食い違いが偽装に見える。
+        // 開いたプロセスの実行ファイル名がスナップショットの名前と違えば、別のプロセス
+        if let Some(path) = &path {
+            let file = std::path::Path::new(path)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_lowercase());
+            if file.as_deref() != Some(name.to_lowercase().as_str()) {
+                return None;
+            }
+        }
         let created = handle.as_ref().and_then(|h| creation_time(h.0));
-        ProcessInfo {
+        Some(ProcessInfo {
             pid,
             // PID 0（System Idle）は親を持たない
             ppid: (pid != 0).then_some(entry.th32ParentProcessID),
-            name: String::from_utf16_lossy(&entry.szExeFile[..len]),
-            path: handle.as_ref().and_then(|h| image_path(h.0)),
+            name,
+            path,
             user: handle.as_ref().and_then(|h| user(h.0, accounts)),
             started: created,
             started_at: created.map(|ticks| ticks / 10_000_000 - FILETIME_UNIX_OFFSET_SECS),
             kernel_thread: false,
             deleted: false,
-        }
+        })
     }
 
     fn image_path(process: HANDLE) -> Option<String> {
@@ -319,7 +334,7 @@ mod imp {
         // 別のプロセスのものになる。読み終えてから起動時刻を読み直し、変わっていたら捨てる
         // （列挙の途中で終わったプロセスと同じ扱い）
         let again = parse_stat_bytes(&fs::read(format!("/proc/{pid}/stat")).ok()?)?;
-        if again.start_ticks != stat.start_ticks {
+        if again.start_ticks != stat.start_ticks || again.exited {
             return None;
         }
         Some(ProcessInfo {
