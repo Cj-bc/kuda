@@ -85,7 +85,14 @@ fn needs_escape(c: char) -> bool {
     c.is_control() || super::unknown::is_bidi_control(c)
 }
 
-/// 端末に出す識別キー。`printable` と同じく制御文字などを `\u{..}` にするが、出力から元の
+/// 識別キーの表示に使わない文字。制御文字などに加え、Markdown の表とインラインコードを
+/// 崩す `|` と `` ` `` も逃がす。こうすると、summary.md の表でもコードとしてそのまま置けて、
+/// 生の Markdown とレンダリング後の見た目が同じになる（どちらを写しても同じ識別キーになる）
+fn identity_needs_escape(c: char) -> bool {
+    needs_escape(c) || c == '|' || c == '`'
+}
+
+/// 端末や summary.md に出す識別キー。制御文字などを `\u{..}` にするが、出力から元の
 /// 識別キーに戻せる（`unescape_identity`）ようにする。そのために、`\u{..}` と読める位置
 /// （`u{` か逃がした文字の直前）に続く `\` だけを 2 倍にする。それ以外の `\`（Windows の
 /// パスの区切りなど）はそのままなので、普通のパスは見たままの文字列で指定できる
@@ -98,7 +105,7 @@ pub fn escape_identity(text: &str) -> String {
             backslashes += 1;
             continue;
         }
-        let escaped = needs_escape(c);
+        let escaped = identity_needs_escape(c);
         let starts_escape = escaped || (c == 'u' && chars.get(i + 1) == Some(&'{'));
         let run = if starts_escape {
             backslashes * 2
@@ -155,6 +162,12 @@ pub fn unescape_identity(text: &str) -> anyhow::Result<String> {
         }
     }
     Ok(out)
+}
+
+/// summary.md の表に置く識別キー。インラインコードの中は Markdown の逃がしが効かないので、
+/// 生の Markdown でもレンダリング後でも、`kuda baseline accept` に渡せる形のまま見える
+pub fn identity_code(text: &str) -> String {
+    format!("`{}`", escape_identity(text))
 }
 
 /// コードの外に置く値。制御文字を見える形にし、リンクや画像になる記号を逃がす
@@ -280,9 +293,10 @@ mod tests {
             r"tail\",
             r"\u{",
             "u{x}",
+            "/tmp/a|b`c`",
         ] {
             let shown = escape_identity(text);
-            assert!(!shown.chars().any(needs_escape), "{shown:?}");
+            assert!(!shown.chars().any(identity_needs_escape), "{shown:?}");
             assert_eq!(unescape_identity(&shown).unwrap(), text, "{shown:?}");
         }
         assert_eq!(
