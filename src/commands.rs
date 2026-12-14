@@ -631,6 +631,38 @@ fn render_identities(rows: &[IdentityRow]) -> String {
     text
 }
 
+/// 引数を、記録にある識別キーに直す。`baseline list` は制御文字を `\u{..}` の形で見せるので、
+/// その表示をそのまま渡しても受け入れられるようにする。そのままの識別キーがあればそれを優先し、
+/// 表示が同じになる識別キーが複数あれば、どれか決められないので失敗する。
+/// どれにも当たらない引数は、そのまま返す（記録に無いことは `accept_identities` が知らせる）。
+/// 同じ識別キーは 1 つにまとめる
+fn resolve_identities(rows: &[IdentityRow], arguments: &[String]) -> Result<Vec<String>> {
+    let mut resolved: Vec<String> = Vec::new();
+    for argument in arguments {
+        let identity = if rows.iter().any(|row| &row.identity == argument) {
+            argument.clone()
+        } else {
+            let shown: Vec<&IdentityRow> = rows
+                .iter()
+                .filter(|row| &incident::printable(&row.identity) == argument)
+                .collect();
+            ensure!(
+                shown.len() <= 1,
+                "{argument} matches {} identities as listed; accept them with --all-reported \
+                 or by their exact text",
+                shown.len()
+            );
+            shown
+                .first()
+                .map_or_else(|| argument.clone(), |row| row.identity.clone())
+        };
+        if !resolved.contains(&identity) {
+            resolved.push(identity);
+        }
+    }
+    Ok(resolved)
+}
+
 /// 受け入れる識別キー。`--all-reported` なら報告済みをすべて
 pub enum Accept {
     Identities(Vec<String>),
@@ -641,12 +673,14 @@ pub fn baseline_accept(config: &Config, paths: &Paths, watch: &str, accept: Acce
     let watch = process_watch(config, watch)?;
     let mut store = Store::open(&paths.db_file())?;
     let accepted = match accept {
-        Accept::Identities(identities) => {
-            store.accept_identities(&watch.name, &identities)?;
+        Accept::Identities(arguments) => {
+            let rows = store.list_identities(&watch.name, None)?;
+            let identities = resolve_identities(&rows, &arguments)?;
+            let changed = store.accept_identities(&watch.name, &identities)?;
             for identity in &identities {
                 log::info!("{}: accepted {}", watch.name, incident::printable(identity));
             }
-            identities.len()
+            changed
         }
         Accept::AllReported => store.accept_all_reported(&watch.name)?,
     };
@@ -939,6 +973,40 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "{text}");
         assert!(text.contains(r"name:evil\u{1b}[2J\u{a}fake"), "{text}");
         assert_eq!(identity_counts(&rows), "known 1, pending 0, reported 1");
+    }
+
+    /// `baseline list` に出た表示のままでも受け入れられる。同じものは 1 つにまとめる
+    #[test]
+    fn listed_identities_resolve_to_the_recorded_text() {
+        let row = |identity: &str| IdentityRow {
+            identity: identity.to_string(),
+            status: IdentityStatus::Reported,
+            first_seen: 0,
+            last_seen: 0,
+            seen_count: 1,
+        };
+        let rows = [row("name:a\nb"), row("/usr/bin/x")];
+        let listed = incident::printable("name:a\nb");
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            resolve_identities(&rows, &args(&[&listed, "/usr/bin/x", "/usr/bin/x"])).unwrap(),
+            ["name:a\nb", "/usr/bin/x"]
+        );
+        // 当たらないものはそのまま（記録に無いことはストアが知らせる）
+        assert_eq!(
+            resolve_identities(&rows, &args(&["typo"])).unwrap(),
+            ["typo"]
+        );
+        // そのままの識別キーが、別の識別キーの表示と同じなら、そのままのほうを取る
+        let literal = row(&listed);
+        let both = [row("name:a\nb"), literal];
+        assert_eq!(
+            resolve_identities(&both, &args(&[&listed])).unwrap(),
+            std::slice::from_ref(&listed)
+        );
+        // 表示が同じになる識別キーが 2 つあれば決められない
+        let ambiguous = [row("a\u{1}"), row("a\u{1}")];
+        assert!(resolve_identities(&ambiguous, &args(&[&incident::printable("a\u{1}")])).is_err());
     }
 
     #[test]

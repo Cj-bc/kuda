@@ -163,27 +163,38 @@ impl Store {
         Ok(list)
     }
 
-    /// 指定した識別キーを known にする。1 つでも記録に無いものがあれば、どれも変えずに失敗する
-    /// （打ち間違いを、受け入れたつもりのまま見逃さないため）。既に known のものはそのまま
-    pub fn accept_identities(&mut self, watch: &str, identities: &[String]) -> Result<()> {
+    /// 指定した識別キーを known にし、status が変わった数を返す。1 つでも記録に無いものが
+    /// あれば、どれも変えずに失敗する（打ち間違いを、受け入れたつもりのまま見逃さないため）。
+    /// 既に known のものはそのままで、数えない
+    pub fn accept_identities(&mut self, watch: &str, identities: &[String]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut missing = Vec::new();
+        let mut changed = 0;
         for identity in identities {
-            let changed = tx.execute(
+            let recorded = tx
+                .query_row(
+                    "SELECT 1 FROM process_identities WHERE watch = ?1 AND identity = ?2",
+                    params![watch, identity],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !recorded {
+                missing.push(identity.as_str());
+                continue;
+            }
+            changed += tx.execute(
                 "UPDATE process_identities SET status = 'known'
-                 WHERE watch = ?1 AND identity = ?2",
+                 WHERE watch = ?1 AND identity = ?2 AND status != 'known'",
                 params![watch, identity],
             )?;
-            if changed == 0 {
-                missing.push(identity.as_str());
-            }
         }
         if !missing.is_empty() {
             // tx は commit せずに捨てるので、変更は戻る
             bail!("not recorded for watch {watch}: {}", missing.join(", "));
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed)
     }
 
     /// reported をすべて known にし、変えた数を返す

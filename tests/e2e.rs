@@ -306,7 +306,14 @@ fn baseline_lists_and_accepts_process_identities() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no-such"));
     assert!(list(&["--status", "known"]).starts_with("no identities recorded"));
 
-    assert_success(&home.kuda(&["baseline", "accept", "--watch", "procs", &first]));
+    // 同じものを 2 回渡しても、変わったのは 1 つ
+    let output = home.kuda(&["baseline", "accept", "--watch", "procs", &first, &first]);
+    assert_success(&output);
+    assert!(
+        stdout(&output).contains("accepted 1 "),
+        "{}",
+        stdout(&output)
+    );
     let known = list(&["--status", "known"]);
     assert_eq!(known.lines().count(), 2, "{known}");
     assert!(known.ends_with(&format!("\t{first}\n")), "{known}");
