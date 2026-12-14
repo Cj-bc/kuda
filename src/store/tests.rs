@@ -651,7 +651,7 @@ fn accepting_an_unknown_identity_changes_nothing() {
 #[test]
 fn accepting_all_reported_leaves_pending_and_other_watches() {
     let mut store = store_with_each_status();
-    assert_eq!(store.accept_all_reported("w").unwrap(), 1);
+    assert_eq!(store.accept_all_reported("w").unwrap(), ["c-reported"]);
     let statuses = store.identity_statuses("w").unwrap();
     assert_eq!(statuses["c-reported"], IdentityStatus::Known);
     assert_eq!(statuses["b-pending"], IdentityStatus::Pending);
@@ -659,7 +659,7 @@ fn accepting_all_reported_leaves_pending_and_other_watches() {
         store.identity_statuses("other").unwrap()["x"],
         IdentityStatus::Reported
     );
-    assert_eq!(store.accept_all_reported("w").unwrap(), 0);
+    assert!(store.accept_all_reported("w").unwrap().is_empty());
 }
 
 #[test]

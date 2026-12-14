@@ -198,20 +198,28 @@ impl Store {
         }
         if !missing.is_empty() {
             // tx は commit せずに捨てるので、変更は戻る
-            // 引数は端末から来るが、制御文字を含みうるので、そのまま出さない
-            let missing: Vec<String> = missing.iter().map(|m| format!("{m:?}")).collect();
+            // 制御文字を含みうるので、そのまま出さない。`baseline list` と同じ形にして、
+            // 写して直せるようにする
+            let missing: Vec<String> = missing
+                .iter()
+                .map(|m| crate::incident::escape_identity(m))
+                .collect();
             bail!("not recorded for watch {watch}: {}", missing.join(", "));
         }
         tx.commit()?;
         Ok(changed)
     }
 
-    /// reported をすべて known にし、変えた数を返す
-    pub fn accept_all_reported(&mut self, watch: &str) -> Result<usize> {
-        Ok(self.conn.execute(
+    /// reported をすべて known にし、変えた識別キーを返す（何を受け入れたかをログに残すため）
+    pub fn accept_all_reported(&mut self, watch: &str) -> Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
             "UPDATE process_identities SET status = 'known'
-             WHERE watch = ?1 AND status = 'reported'",
-            params![watch],
-        )?)
+             WHERE watch = ?1 AND status = 'reported'
+             RETURNING identity",
+        )?;
+        let rows = statement.query_map(params![watch], |row| row.get(0))?;
+        let mut accepted = rows.collect::<rusqlite::Result<Vec<String>>>()?;
+        accepted.sort();
+        Ok(accepted)
     }
 }

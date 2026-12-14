@@ -646,6 +646,13 @@ fn resolve_identities(arguments: &[String]) -> Result<Vec<String>> {
     Ok(resolved)
 }
 
+fn log_accepted<'a>(watch: &str, identities: impl Iterator<Item = &'a str>) {
+    for identity in identities {
+        let shown = incident::escape_identity(identity);
+        log::info!("{watch}: accepted {shown}");
+    }
+}
+
 /// 受け入れる識別キー。`--all-reported` なら報告済みをすべて
 pub enum Accept {
     Identities(Vec<String>),
@@ -660,13 +667,14 @@ pub fn baseline_accept(config: &Config, paths: &Paths, watch: &str, accept: Acce
             let identities = resolve_identities(&arguments)?;
             // 既に known だったものは、受け入れたことにしない
             let changed = store.accept_identities(&watch.name, &identities)?;
-            for identity in &changed {
-                let shown = incident::escape_identity(identity);
-                log::info!("{}: accepted {shown}", watch.name);
-            }
+            log_accepted(&watch.name, changed.iter().copied());
             changed.len()
         }
-        Accept::AllReported => store.accept_all_reported(&watch.name)?,
+        Accept::AllReported => {
+            let changed = store.accept_all_reported(&watch.name)?;
+            log_accepted(&watch.name, changed.iter().map(String::as_str));
+            changed.len()
+        }
     };
     // 何を正常として受け入れたかは、後から調べられるようログに残す
     log::info!("{}: accepted {accepted} identity(ies) as known", watch.name);
