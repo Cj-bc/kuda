@@ -64,12 +64,15 @@ pub fn collect(paths: &Paths) -> Result<Value> {
     let before = enumerate()?;
     let listeners = imp::listeners()?;
     let processes = enumerate()?;
-    let listeners = only_stable_owners(listeners, &stable_pids(&before, &processes));
     let excluded = excluded_pids(
         &processes,
         &investigation::excluded_roots(paths, &processes),
     );
+    // 除外を先に行う。確かめられない持ち主を先に外すと、除外対象と、確かめられなかった
+    // 別のプロセスが共有するソケットで除外対象だけが残り、生きている待ち受けごと消える。
+    // 丸ごと除くのは、表に載っていた持ち主が全員除外対象のときだけにする
     let listeners = without_excluded(listeners, &excluded);
+    let listeners = only_stable_owners(listeners, &stable_pids(&before, &processes));
     let identities = identities(Os::current(), &processes);
     Ok(render(&listeners, &identities, &imp::ephemeral_ports()))
 }
@@ -615,6 +618,21 @@ mod tests {
         );
         let owners: Vec<&[u32]> = kept.iter().map(|l| l.pids.as_slice()).collect();
         assert_eq!(owners, [&[22][..], &[], &[4]]);
+    }
+
+    /// 除外対象と、確かめられなかった別のプロセスが共有するソケットは、持ち主不明として残る
+    /// （`collect` と同じく、除外を先に、確かめを後に行う）
+    #[test]
+    fn a_socket_shared_with_an_unverified_owner_is_kept() {
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let excluded = HashSet::from([101]);
+        let stable = HashSet::from([101]);
+        let kept = only_stable_owners(
+            without_excluded(vec![listener("tcp", any, 9000, &[101, 55])], &excluded),
+            &stable,
+        );
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].pids.is_empty());
     }
 
     /// リンクローカルの同じアドレスでも、インターフェースが違えば別の待ち受け
