@@ -163,13 +163,17 @@ impl Store {
         Ok(list)
     }
 
-    /// 指定した識別キーを known にし、status が変わった数を返す。1 つでも記録に無いものが
+    /// 指定した識別キーを known にし、status が変わったものを返す。1 つでも記録に無いものが
     /// あれば、どれも変えずに失敗する（打ち間違いを、受け入れたつもりのまま見逃さないため）。
-    /// 既に known のものはそのままで、数えない
-    pub fn accept_identities(&mut self, watch: &str, identities: &[String]) -> Result<usize> {
+    /// 既に known のものはそのままで、返さない
+    pub fn accept_identities<'a>(
+        &mut self,
+        watch: &str,
+        identities: &'a [String],
+    ) -> Result<Vec<&'a str>> {
         let tx = self.conn.transaction()?;
         let mut missing = Vec::new();
-        let mut changed = 0;
+        let mut changed = Vec::new();
         for identity in identities {
             let recorded = tx
                 .query_row(
@@ -183,11 +187,14 @@ impl Store {
                 missing.push(identity.as_str());
                 continue;
             }
-            changed += tx.execute(
+            let updated = tx.execute(
                 "UPDATE process_identities SET status = 'known'
                  WHERE watch = ?1 AND identity = ?2 AND status != 'known'",
                 params![watch, identity],
             )?;
+            if updated > 0 {
+                changed.push(identity.as_str());
+            }
         }
         if !missing.is_empty() {
             // tx は commit せずに捨てるので、変更は戻る

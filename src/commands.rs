@@ -658,12 +658,13 @@ pub fn baseline_accept(config: &Config, paths: &Paths, watch: &str, accept: Acce
     let accepted = match accept {
         Accept::Identities(arguments) => {
             let identities = resolve_identities(&arguments)?;
+            // 既に known だったものは、受け入れたことにしない
             let changed = store.accept_identities(&watch.name, &identities)?;
-            for identity in &identities {
+            for identity in &changed {
                 let shown = incident::escape_identity(identity);
                 log::info!("{}: accepted {shown}", watch.name);
             }
-            changed
+            changed.len()
         }
         Accept::AllReported => store.accept_all_reported(&watch.name)?,
     };

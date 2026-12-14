@@ -622,17 +622,14 @@ fn identities_are_listed_in_order_and_filtered_by_status() {
 #[test]
 fn accepting_makes_identities_known() {
     let mut store = store_with_each_status();
-    let changed = store
-        .accept_identities("w", &["b-pending".to_string(), "c-reported".to_string()])
-        .unwrap();
-    assert_eq!(changed, 2);
+    let both = ["b-pending".to_string(), "c-reported".to_string()];
+    let changed = store.accept_identities("w", &both).unwrap();
+    assert_eq!(changed, ["b-pending", "c-reported"]);
     let statuses = store.identity_statuses("w").unwrap();
     assert!(statuses.values().all(|s| *s == IdentityStatus::Known));
-    // 既に known のものを受け入れても失敗しないが、変えた数には入らない
-    let changed = store
-        .accept_identities("w", &["a-known".to_string()])
-        .unwrap();
-    assert_eq!(changed, 0);
+    // 既に known のものを受け入れても失敗しないが、変わったものには入らない
+    let known = ["a-known".to_string()];
+    assert!(store.accept_identities("w", &known).unwrap().is_empty());
 }
 
 /// 記録に無い識別キーが 1 つでもあれば、どれも変えない
