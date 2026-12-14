@@ -208,6 +208,11 @@ mod imp {
         users: &[(u32, String)],
     ) -> Option<ProcessInfo> {
         let stat = parse_stat_bytes(&fs::read(format!("/proc/{pid}/stat")).ok()?)?;
+        // ゾンビ（Z）と終わりかけ（X）は、もう何も実行していない。実行ファイルのリンクも
+        // 読めないので、名前だけの識別キーになり、既知のプログラムの子でも未知に見えてしまう
+        if stat.exited {
+            return None;
+        }
         // 他ユーザーのプロセスやカーネルスレッドでは読めない
         let exe = format!("/proc/{pid}/exe");
         let (path, deleted) = match fs::read_link(&exe) {
@@ -246,6 +251,8 @@ mod imp {
         ppid: u32,
         start_ticks: u64,
         kernel_thread: bool,
+        /// state が Z（ゾンビ）か X（終わりかけ）
+        exited: bool,
     }
 
     /// include/linux/sched.h の PF_KTHREAD。PID の名前空間の中でも正しく判定できる
@@ -269,6 +276,7 @@ mod imp {
             ppid: rest.get(1)?.parse().ok()?,
             start_ticks: rest.get(19)?.parse().ok()?,
             kernel_thread: flags & PF_KTHREAD != 0,
+            exited: matches!(*rest.first()?, "Z" | "X" | "x"),
         })
     }
 
@@ -323,6 +331,14 @@ mod imp {
             // kworker の実例。flags 0x4208060 に PF_KTHREAD（0x200000）が立っている
             let line = "88 (kworker/0:1H) I 2 0 0 0 -1 69238880 0 0 0 0 0 0 0 0 0 -20 1 0 77 0 0";
             assert!(parse_stat_bytes(line.as_bytes()).unwrap().kernel_thread);
+        }
+
+        #[test]
+        fn zombies_are_told_by_their_state() {
+            let zombie = "42 (sh) Z 7 42 42 0 -1 4194572 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0";
+            assert!(parse_stat_bytes(zombie.as_bytes()).unwrap().exited);
+            let sleeping = "42 (sh) S 7 42 42 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0";
+            assert!(!parse_stat_bytes(sleeping.as_bytes()).unwrap().exited);
         }
 
         #[test]
