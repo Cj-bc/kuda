@@ -21,7 +21,9 @@ Kuda は、ネットワークの疎通や、普段いないプロセスの出現
 | `kuda check` | 1 回分の監視を実行する。スケジューラが起動するのはこれです（`--force` で interval を無視） |
 | `kuda snapshot` | スナップショットを取り、成功した collector の分を `last_known_good` として保存する |
 | `kuda diagnose --watch <名前>` | 事件ディレクトリを作り、LLM に調査させる（`--dry-run` で事件ディレクトリだけ作る） |
-| `kuda status` | watch ごとのサンプル数、ベースライン、スナップショット、クールダウンを表示する |
+| `kuda status` | watch ごとのサンプル数、ベースライン、スナップショット、クールダウンを表示する（プロセスの監視では、学習期間の残りと status ごとの件数も） |
+| `kuda baseline list --watch <名前>` | プロセスの監視で記録した識別キーと status を表示する（`--status known\|pending\|reported` で絞り込む） |
+| `kuda baseline accept --watch <名前> <識別キー>...` | 識別キーを known にし、以後は報告しない（`--all-reported` で報告済みをまとめて） |
 | `kuda check-config` | 設定ファイルと、それが参照するもの（プロンプト、バックエンドのコマンド）を検証する |
 | `kuda check-backends` | LLM バックエンドが使える状態かを表示する |
 

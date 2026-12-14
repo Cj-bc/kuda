@@ -16,7 +16,7 @@ use crate::notify::{self, Event};
 use crate::os::Os;
 use crate::paths::{Paths, create_private_dir};
 use crate::probe::{self, ProbeRun};
-use crate::store::{ProbeState, SnapshotState, Store};
+use crate::store::{IdentityRow, IdentityStatus, ProbeState, SnapshotState, Store};
 use crate::time::format_time;
 use crate::trigger::{self, Outcome};
 use anyhow::{Context, Result, bail, ensure};
@@ -549,8 +549,110 @@ pub fn status(config: &Config, paths: &Paths) -> Result<()> {
         let stats = baseline::stats(&store, &watch.name, &watch.stats, now())?;
         print_baseline(&stats);
         println!("  last snapshot: {}", snapshot_status(&snapshot));
+        if let ProbeSpec::Process(spec) = &watch.probe {
+            let started = store.learning_started(&watch.name)?;
+            println!(
+                "  learning: {}",
+                learning_status(started, spec.learn_for, now())
+            );
+            let rows = store.list_identities(&watch.name, None)?;
+            println!("  identities: {}", identity_counts(&rows));
+        }
         print_trigger_status(watch, &state, now());
     }
+    Ok(())
+}
+
+/// 学習期間の残り。起点は最初の check で決まる
+fn learning_status(started: Option<i64>, learn_for: Duration, now: i64) -> String {
+    let Some(started) = started else {
+        return "not started (begins at the first check)".to_string();
+    };
+    let end = started.saturating_add(learn_for.as_secs() as i64);
+    if now < end {
+        format!("until {} ({}s remaining)", format_time(end), end - now)
+    } else {
+        format!("ended at {}", format_time(end))
+    }
+}
+
+fn identity_counts(rows: &[IdentityRow]) -> String {
+    let count = |status| rows.iter().filter(|row| row.status == status).count();
+    format!(
+        "known {}, pending {}, reported {}",
+        count(IdentityStatus::Known),
+        count(IdentityStatus::Pending),
+        count(IdentityStatus::Reported)
+    )
+}
+
+/// `kuda baseline` が扱えるのは kind = "process" の watch だけ
+fn process_watch<'a>(config: &'a Config, name: &str) -> Result<&'a Watch> {
+    let watch = config.watch(name)?;
+    ensure!(
+        matches!(watch.probe, ProbeSpec::Process(_)),
+        "watch {name} is not a process watch (kind = \"process\")"
+    );
+    Ok(watch)
+}
+
+pub fn baseline_list(
+    config: &Config,
+    paths: &Paths,
+    watch: &str,
+    status: Option<IdentityStatus>,
+) -> Result<()> {
+    let watch = process_watch(config, watch)?;
+    let store = Store::open(&paths.db_file())?;
+    print!(
+        "{}",
+        render_identities(&store.list_identities(&watch.name, status)?)
+    );
+    Ok(())
+}
+
+/// 識別キーは長さがまちまちなので最後の列に置く。パスや名前は攻撃者が決められるので、
+/// 端末の制御列にならないよう、制御文字を見える形にする
+fn render_identities(rows: &[IdentityRow]) -> String {
+    if rows.is_empty() {
+        return "no identities recorded\n".to_string();
+    }
+    let mut text = "status\tfirst_seen\tlast_seen\tseen_count\tidentity\n".to_string();
+    for row in rows {
+        text.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            row.status.as_str(),
+            format_time(row.first_seen),
+            format_time(row.last_seen),
+            row.seen_count,
+            incident::printable(&row.identity)
+        ));
+    }
+    text
+}
+
+/// 受け入れる識別キー。`--all-reported` なら報告済みをすべて
+pub enum Accept {
+    Identities(Vec<String>),
+    AllReported,
+}
+
+pub fn baseline_accept(config: &Config, paths: &Paths, watch: &str, accept: Accept) -> Result<()> {
+    let watch = process_watch(config, watch)?;
+    let mut store = Store::open(&paths.db_file())?;
+    let accepted = match accept {
+        Accept::Identities(identities) => {
+            store.accept_identities(&watch.name, &identities)?;
+            for identity in &identities {
+                log::info!("{}: accepted {}", watch.name, incident::printable(identity));
+            }
+            identities.len()
+        }
+        Accept::AllReported => store.accept_all_reported(&watch.name)?,
+    };
+    // 何を正常として受け入れたかは、後から調べられるようログに残す
+    log::info!("{}: accepted {accepted} identity(ies) as known", watch.name);
+    println!("{}: accepted {accepted} identity(ies) as known", watch.name);
     Ok(())
 }
 
@@ -806,6 +908,37 @@ mod tests {
         let interval = Duration::from_secs(600);
         let state = snapshot_state(Some(1000), Some(0));
         assert!(is_snapshot_due(&state, 1600, interval));
+    }
+
+    #[test]
+    fn learning_status_tells_each_phase() {
+        let week = Duration::from_secs(7 * 86400);
+        assert!(learning_status(None, week, 0).starts_with("not started"));
+        let running = learning_status(Some(1000), week, 1000 + 86400);
+        assert!(running.contains("518400s remaining"), "{running}");
+        let ended = learning_status(Some(1000), week, 1000 + 7 * 86400);
+        assert!(ended.starts_with("ended at"), "{ended}");
+    }
+
+    #[test]
+    fn identity_list_shows_control_characters_escaped() {
+        let row = |identity: &str, status| IdentityRow {
+            identity: identity.to_string(),
+            status,
+            first_seen: 0,
+            last_seen: 0,
+            seen_count: 3,
+        };
+        assert_eq!(render_identities(&[]), "no identities recorded\n");
+        let rows = [
+            row("/usr/bin/a", IdentityStatus::Known),
+            row("name:evil\u{1b}[2J\nfake", IdentityStatus::Reported),
+        ];
+        let text = render_identities(&rows);
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains(r"name:evil\u{1b}[2J\u{a}fake"), "{text}");
+        assert_eq!(identity_counts(&rows), "known 1, pending 0, reported 1");
     }
 
     #[test]

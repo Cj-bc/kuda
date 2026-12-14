@@ -25,7 +25,7 @@ impl IdentityStatus {
         }
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub fn parse(text: &str) -> Result<Self> {
         match text {
             "known" => Ok(Self::Known),
             "pending" => Ok(Self::Pending),
@@ -33,6 +33,16 @@ impl IdentityStatus {
             other => bail!("unknown identity status: {other}"),
         }
     }
+}
+
+/// `kuda baseline list` の 1 行
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdentityRow {
+    pub identity: String,
+    pub status: IdentityStatus,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub seen_count: i64,
 }
 
 impl Store {
@@ -115,5 +125,73 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// watch の識別キーを、識別キーの昇順で返す。`status` を渡せば、その status のものだけ
+    pub fn list_identities(
+        &self,
+        watch: &str,
+        status: Option<IdentityStatus>,
+    ) -> Result<Vec<IdentityRow>> {
+        let mut statement = self.conn.prepare(
+            "SELECT identity, status, first_seen, last_seen, seen_count
+             FROM process_identities
+             WHERE watch = ?1 AND (?2 IS NULL OR status = ?2)
+             ORDER BY identity",
+        )?;
+        let rows =
+            statement.query_map(params![watch, status.map(IdentityStatus::as_str)], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?;
+        let mut list = Vec::new();
+        for row in rows {
+            let (identity, status, first_seen, last_seen, seen_count) = row?;
+            list.push(IdentityRow {
+                identity,
+                status: IdentityStatus::parse(&status)?,
+                first_seen,
+                last_seen,
+                seen_count,
+            });
+        }
+        Ok(list)
+    }
+
+    /// 指定した識別キーを known にする。1 つでも記録に無いものがあれば、どれも変えずに失敗する
+    /// （打ち間違いを、受け入れたつもりのまま見逃さないため）。既に known のものはそのまま
+    pub fn accept_identities(&mut self, watch: &str, identities: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut missing = Vec::new();
+        for identity in identities {
+            let changed = tx.execute(
+                "UPDATE process_identities SET status = 'known'
+                 WHERE watch = ?1 AND identity = ?2",
+                params![watch, identity],
+            )?;
+            if changed == 0 {
+                missing.push(identity.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            // tx は commit せずに捨てるので、変更は戻る
+            bail!("not recorded for watch {watch}: {}", missing.join(", "));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// reported をすべて known にし、変えた数を返す
+    pub fn accept_all_reported(&mut self, watch: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE process_identities SET status = 'known'
+             WHERE watch = ?1 AND status = 'reported'",
+            params![watch],
+        )?)
     }
 }

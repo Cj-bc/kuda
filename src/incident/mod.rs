@@ -12,6 +12,7 @@ use crate::store::MetricRow;
 use crate::time::format_time;
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, TimeZone};
+pub use diff::printable;
 use diff::render_diff;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

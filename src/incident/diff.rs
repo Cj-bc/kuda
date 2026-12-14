@@ -66,10 +66,10 @@ fn flatten(path: &str, value: &Value, out: &mut BTreeMap<String, String>) {
     }
 }
 
-/// 差分の 1 行に載せる文字列。プロセス名やパスは攻撃者が決められるので、改行で見出しや
-/// 偽の項目を作られないよう、制御文字と向きを変える書式文字を `\u{..}` の形で見せる。
-/// 生の値は current.json と last_known_good.json に残る
-fn printable(text: &str) -> String {
+/// 差分の 1 行（や端末）に載せる文字列。プロセス名やパスは攻撃者が決められるので、改行で
+/// 見出しや偽の項目を作られたり、端末の制御列を送り込まれたりしないよう、制御文字と向きを
+/// 変える書式文字を `\u{..}` の形で見せる。生の値は current.json と last_known_good.json に残る
+pub fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() || super::unknown::is_bidi_control(c) {

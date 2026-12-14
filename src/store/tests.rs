@@ -569,6 +569,100 @@ fn only_pending_identities_become_reported() {
     assert!(store.identity_statuses("other").unwrap().is_empty());
 }
 
+/// known / pending / reported を 1 つずつ持つ watch "w" と、別の watch の reported
+fn store_with_each_status() -> Store {
+    let mut store = Store::in_memory().unwrap();
+    store
+        .observe_identities(
+            "w",
+            10,
+            &[
+                ("b-pending".to_string(), IdentityStatus::Pending),
+                ("a-known".to_string(), IdentityStatus::Known),
+                ("c-reported".to_string(), IdentityStatus::Pending),
+            ],
+        )
+        .unwrap();
+    store
+        .observe_identities("w", 20, &[("a-known".to_string(), IdentityStatus::Known)])
+        .unwrap();
+    store
+        .mark_reported("w", &["c-reported".to_string()])
+        .unwrap();
+    store
+        .observe_identities("other", 10, &[("x".to_string(), IdentityStatus::Pending)])
+        .unwrap();
+    store.mark_reported("other", &["x".to_string()]).unwrap();
+    store
+}
+
+#[test]
+fn identities_are_listed_in_order_and_filtered_by_status() {
+    let store = store_with_each_status();
+    let all = store.list_identities("w", None).unwrap();
+    let keys: Vec<_> = all.iter().map(|row| row.identity.as_str()).collect();
+    assert_eq!(keys, ["a-known", "b-pending", "c-reported"]);
+    assert_eq!(
+        all[0],
+        IdentityRow {
+            identity: "a-known".to_string(),
+            status: IdentityStatus::Known,
+            first_seen: 10,
+            last_seen: 20,
+            seen_count: 2,
+        }
+    );
+    let reported = store
+        .list_identities("w", Some(IdentityStatus::Reported))
+        .unwrap();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].identity, "c-reported");
+}
+
+#[test]
+fn accepting_makes_identities_known() {
+    let mut store = store_with_each_status();
+    store
+        .accept_identities("w", &["b-pending".to_string(), "c-reported".to_string()])
+        .unwrap();
+    let statuses = store.identity_statuses("w").unwrap();
+    assert!(statuses.values().all(|s| *s == IdentityStatus::Known));
+    // 既に known のものを受け入れても失敗しない
+    store
+        .accept_identities("w", &["a-known".to_string()])
+        .unwrap();
+}
+
+/// 記録に無い識別キーが 1 つでもあれば、どれも変えない
+#[test]
+fn accepting_an_unknown_identity_changes_nothing() {
+    let mut store = store_with_each_status();
+    let error = store
+        .accept_identities("w", &["b-pending".to_string(), "typo".to_string()])
+        .unwrap_err();
+    assert!(error.to_string().contains("typo"), "{error}");
+    assert_eq!(
+        store.identity_statuses("w").unwrap()["b-pending"],
+        IdentityStatus::Pending
+    );
+    // 別の watch の識別キーも、この watch には無い
+    assert!(store.accept_identities("w", &["x".to_string()]).is_err());
+}
+
+#[test]
+fn accepting_all_reported_leaves_pending_and_other_watches() {
+    let mut store = store_with_each_status();
+    assert_eq!(store.accept_all_reported("w").unwrap(), 1);
+    let statuses = store.identity_statuses("w").unwrap();
+    assert_eq!(statuses["c-reported"], IdentityStatus::Known);
+    assert_eq!(statuses["b-pending"], IdentityStatus::Pending);
+    assert_eq!(
+        store.identity_statuses("other").unwrap()["x"],
+        IdentityStatus::Reported
+    );
+    assert_eq!(store.accept_all_reported("w").unwrap(), 0);
+}
+
 #[test]
 fn learning_start_is_set_once_and_independent_of_check_state() {
     let store = Store::in_memory().unwrap();

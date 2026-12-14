@@ -82,10 +82,60 @@ enum Command {
     },
     /// Show samples, baselines, snapshots and cooldowns for each watch
     Status,
+    /// List or accept the known processes of a process watch
+    Baseline {
+        #[command(subcommand)]
+        command: BaselineCommand,
+    },
     /// Validate the config file and everything it refers to
     CheckConfig,
     /// Show whether each LLM backend is available
     CheckBackends,
+}
+
+#[derive(Subcommand)]
+enum BaselineCommand {
+    /// Show each recorded process identity with its status and when it was seen
+    List {
+        /// Name of a watch with kind = "process"
+        #[arg(long)]
+        watch: String,
+        /// Show only identities with this status
+        #[arg(long, value_enum)]
+        status: Option<StatusArg>,
+    },
+    /// Mark identities as known so that they are no longer reported
+    Accept {
+        /// Name of a watch with kind = "process"
+        #[arg(long)]
+        watch: String,
+        /// Identities to accept, as shown by `kuda baseline list`
+        #[arg(
+            required_unless_present = "all_reported",
+            conflicts_with = "all_reported"
+        )]
+        identities: Vec<String>,
+        /// Accept every identity that has been reported
+        #[arg(long)]
+        all_reported: bool,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum StatusArg {
+    Known,
+    Pending,
+    Reported,
+}
+
+impl From<StatusArg> for store::IdentityStatus {
+    fn from(status: StatusArg) -> Self {
+        match status {
+            StatusArg::Known => Self::Known,
+            StatusArg::Pending => Self::Pending,
+            StatusArg::Reported => Self::Reported,
+        }
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -121,6 +171,24 @@ fn run(cli: Cli) -> Result<()> {
             },
         ),
         Command::Status => commands::status(&config, &paths),
+        Command::Baseline {
+            command: BaselineCommand::List { watch, status },
+        } => commands::baseline_list(&config, &paths, &watch, status.map(Into::into)),
+        Command::Baseline {
+            command:
+                BaselineCommand::Accept {
+                    watch,
+                    identities,
+                    all_reported,
+                },
+        } => {
+            let accept = if all_reported {
+                commands::Accept::AllReported
+            } else {
+                commands::Accept::Identities(identities)
+            };
+            commands::baseline_accept(&config, &paths, &watch, accept)
+        }
         Command::CheckConfig => commands::check_config(&config, &paths),
         Command::CheckBackends => commands::check_backends(&config),
     }

@@ -20,7 +20,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use hist::V1Hist;
-pub use identities::IdentityStatus;
+pub use identities::{IdentityRow, IdentityStatus};
 pub use metrics::MetricRow;
 pub use state::{ProbeState, SnapshotState};
 

@@ -53,7 +53,7 @@ kuda/
   prompts/
     network.md
   src/
-    lib.rs               # CLI（check / snapshot / diagnose / status / check-config / check-backends）
+    lib.rs               # CLI（check / snapshot / diagnose / status / baseline / check-config / check-backends）
     main.rs              # kuda の入口
     bin/kudaw.rs         # kudaw の入口（Windows では GUI サブシステム）
     commands.rs          # 各サブコマンドの本体

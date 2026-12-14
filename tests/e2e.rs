@@ -275,6 +275,60 @@ fn windowless_binary_runs_the_same_cycle() {
     assert!(text.contains("fake-report-body"), "{text}");
 }
 
+/// 学習期間なしの process の watch では、初回に見えたものがすべて pending になる。
+/// それを `baseline list` で見て、`baseline accept` で known にする
+#[test]
+fn baseline_lists_and_accepts_process_identities() {
+    let home = Home::new(
+        "baseline",
+        "[[watch]]\nname = \"procs\"\n[watch.probe]\nkind = \"process\"\n\
+         [watch.baseline]\nlearn_for = \"0s\"\n",
+    );
+    assert_success(&home.kuda(&["check", "--force"]));
+
+    let list = |args: &[&str]| {
+        let output = home.kuda(&[&["baseline", "list", "--watch", "procs"], args].concat());
+        assert_success(&output);
+        stdout(&output)
+    };
+    let pending = list(&["--status", "pending"]);
+    let first = pending
+        .lines()
+        .nth(1)
+        .and_then(|line| line.rsplit('\t').next())
+        .unwrap_or_else(|| panic!("no pending identity: {pending}"))
+        .to_string();
+    assert!(list(&["--status", "known"]).starts_with("no identities recorded"));
+
+    // 記録に無い識別キーが混ざっていれば、どれも受け入れない
+    let output = home.kuda(&["baseline", "accept", "--watch", "procs", &first, "no-such"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no-such"));
+    assert!(list(&["--status", "known"]).starts_with("no identities recorded"));
+
+    assert_success(&home.kuda(&["baseline", "accept", "--watch", "procs", &first]));
+    let known = list(&["--status", "known"]);
+    assert_eq!(known.lines().count(), 2, "{known}");
+    assert!(known.ends_with(&format!("\t{first}\n")), "{known}");
+
+    // 報告済みは無いので、まとめての受け入れは何も変えない
+    let output = home.kuda(&["baseline", "accept", "--watch", "procs", "--all-reported"]);
+    assert_success(&output);
+    assert!(
+        stdout(&output).contains("accepted 0"),
+        "{}",
+        stdout(&output)
+    );
+
+    let status = stdout(&home.kuda(&["status"]));
+    assert!(status.contains("learning: ended at"), "{status}");
+    assert!(status.contains("identities: known 1, pending "), "{status}");
+
+    // process でない watch や、無い watch は扱わない
+    let other = home.kuda(&["baseline", "list", "--watch", "nope"]);
+    assert!(!other.status.success());
+}
+
 #[test]
 fn invalid_config_fails_with_a_message() {
     let home = Home::new("invalid", &failing_watch(closed_port(), 2));
