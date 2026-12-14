@@ -101,7 +101,7 @@ mod tests {
         assert_eq!(value["name:system"]["paths"], json!([]));
     }
 
-    /// 削除済みの版が代表（PID 最小）でなくても、deleted の印は付く
+    /// 削除済みの版の PID が最小でなくても、deleted の印は付く
     #[test]
     fn any_deleted_instance_marks_the_identity() {
         let new = process(1, "tool", Some(r"C:\Apps\tool.exe"));
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(value[r"c:\apps\tool.exe"]["flags"], json!(["deleted"]));
     }
 
-    /// 代表（PID 最小）が終わって別のプロセスに替わっても、集合が同じなら出力は同じ
+    /// 代表が終わって別のプロセスに替わっても、集合が同じなら出力は同じ
     #[test]
     fn a_new_representative_does_not_change_the_output() {
         let mut root = process(1, "agent", Some(r"C:\Apps\agent.exe"));

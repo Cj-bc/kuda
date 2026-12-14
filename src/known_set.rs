@@ -333,7 +333,7 @@ pub fn own_root(processes: &[ProcessInfo]) -> Option<(u32, i64)> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingProcess {
     pub identity: Identity,
-    /// 同じ識別キーのプロセスのうち、PID が最小のもの
+    /// 同じ識別キーのプロセスの代表（`Observed::process` と同じ）
     pub process: ProcessInfo,
     pub user_writable: bool,
     pub masquerade: bool,
@@ -371,7 +371,7 @@ impl Classification {
 /// 識別キーごとにまとめた、今 動いているプロセス
 pub struct Observed<'a> {
     pub identity: Identity,
-    /// 代表のプロセス（PID が最小のもの）
+    /// 代表のプロセス。削除済みの実行ファイルで動いているものを先に、その中で PID が最小のもの
     pub process: &'a ProcessInfo,
     /// 同じ識別キーで動いているプロセス全員
     pub members: Vec<&'a ProcessInfo>,
