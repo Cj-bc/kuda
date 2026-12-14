@@ -66,19 +66,95 @@ fn flatten(path: &str, value: &Value, out: &mut BTreeMap<String, String>) {
     }
 }
 
-/// 差分の 1 行（や端末）に載せる文字列。プロセス名やパスは攻撃者が決められるので、改行で
-/// 見出しや偽の項目を作られたり、端末の制御列を送り込まれたりしないよう、制御文字と向きを
-/// 変える書式文字を `\u{..}` の形で見せる。生の値は current.json と last_known_good.json に残る
-pub fn printable(text: &str) -> String {
+/// 差分の 1 行に載せる文字列。プロセス名やパスは攻撃者が決められるので、改行で見出しや
+/// 偽の項目を作られないよう、制御文字と向きを変える書式文字を `\u{..}` の形で見せる。
+/// 生の値は current.json と last_known_good.json に残る
+fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control() || super::unknown::is_bidi_control(c) {
+            if needs_escape(c) {
                 format!("\\u{{{:x}}}", c as u32)
             } else {
                 c.to_string()
             }
         })
         .collect()
+}
+
+fn needs_escape(c: char) -> bool {
+    c.is_control() || super::unknown::is_bidi_control(c)
+}
+
+/// 端末に出す識別キー。`printable` と同じく制御文字などを `\u{..}` にするが、出力から元の
+/// 識別キーに戻せる（`unescape_identity`）ようにする。そのために、`\u{..}` と読める位置
+/// （`u{` か逃がした文字の直前）に続く `\` だけを 2 倍にする。それ以外の `\`（Windows の
+/// パスの区切りなど）はそのままなので、普通のパスは見たままの文字列で指定できる
+pub fn escape_identity(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut backslashes = 0;
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let escaped = needs_escape(c);
+        let starts_escape = escaped || (c == 'u' && chars.get(i + 1) == Some(&'{'));
+        let run = if starts_escape {
+            backslashes * 2
+        } else {
+            backslashes
+        };
+        out.extend(std::iter::repeat_n('\\', run));
+        backslashes = 0;
+        if escaped {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes));
+    out
+}
+
+/// `escape_identity` の出力を元の識別キーに戻す
+pub fn unescape_identity(text: &str) -> anyhow::Result<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while chars.get(i) == Some(&'\\') {
+            i += 1;
+        }
+        let run = i - start;
+        let before_escape = chars.get(i) == Some(&'u') && chars.get(i + 1) == Some(&'{');
+        if !before_escape {
+            out.extend(std::iter::repeat_n('\\', run));
+            continue;
+        }
+        out.extend(std::iter::repeat_n('\\', run / 2));
+        if run % 2 == 1 {
+            let close = chars[i..]
+                .iter()
+                .position(|&c| c == '}')
+                .map(|offset| i + offset)
+                .ok_or_else(|| anyhow::anyhow!("unterminated \\u{{..}} in {text:?}"))?;
+            let hex: String = chars[i + 2..close].iter().collect();
+            let c = u32::from_str_radix(&hex, 16)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| anyhow::anyhow!("invalid \\u{{{hex}}} in {text:?}"))?;
+            out.push(c);
+            i = close + 1;
+        }
+    }
+    Ok(out)
 }
 
 /// コードの外に置く値。制御文字を見える形にし、リンクや画像になる記号を逃がす
@@ -188,6 +264,36 @@ pub(super) fn render_diff(last_good: Option<&KnownGood>, current: &Snapshot) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 端末に出した識別キーから、元の識別キーに戻せる。普通のパスは変わらない
+    #[test]
+    fn listed_identities_round_trip() {
+        for text in [
+            r"c:\windows\system32\svchost.exe",
+            "/usr/bin/tool",
+            "name:evil\u{1b}[2J\nfake",
+            "\t",
+            r"a\u{9}",
+            r"a\\u{9}",
+            "a\\\u{9}",
+            "a\\\\\u{202e}b",
+            r"tail\",
+            r"\u{",
+            "u{x}",
+        ] {
+            let shown = escape_identity(text);
+            assert!(!shown.chars().any(needs_escape), "{shown:?}");
+            assert_eq!(unescape_identity(&shown).unwrap(), text, "{shown:?}");
+        }
+        assert_eq!(
+            escape_identity(r"c:\windows\system32\svchost.exe"),
+            r"c:\windows\system32\svchost.exe"
+        );
+        // タブと、文字どおり `\u{9}` と書かれた名前は、見た目でも区別できる
+        assert_ne!(escape_identity("a\t"), escape_identity(r"a\u{9}"));
+        assert!(unescape_identity(r"\u{zz}").is_err());
+        assert!(unescape_identity(r"\u{9").is_err());
+    }
     use serde_json::json;
 
     fn snapshot(routes: Value) -> Snapshot {

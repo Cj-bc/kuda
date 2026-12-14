@@ -191,6 +191,8 @@ impl Store {
         }
         if !missing.is_empty() {
             // tx は commit せずに捨てるので、変更は戻る
+            // 引数は端末から来るが、制御文字を含みうるので、そのまま出さない
+            let missing: Vec<String> = missing.iter().map(|m| format!("{m:?}")).collect();
             bail!("not recorded for watch {watch}: {}", missing.join(", "));
         }
         tx.commit()?;

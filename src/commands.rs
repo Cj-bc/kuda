@@ -612,7 +612,8 @@ pub fn baseline_list(
 }
 
 /// 識別キーは長さがまちまちなので最後の列に置く。パスや名前は攻撃者が決められるので、
-/// 端末の制御列にならないよう、制御文字を見える形にする
+/// 端末の制御列にならないよう、制御文字を見える形にする。表示から元の識別キーに戻せる形
+/// （`incident::escape_identity`）なので、`baseline accept` に表示のまま渡せる
 fn render_identities(rows: &[IdentityRow]) -> String {
     if rows.is_empty() {
         return "no identities recorded\n".to_string();
@@ -625,37 +626,19 @@ fn render_identities(rows: &[IdentityRow]) -> String {
             format_time(row.first_seen),
             format_time(row.last_seen),
             row.seen_count,
-            incident::printable(&row.identity)
+            incident::escape_identity(&row.identity)
         ));
     }
     text
 }
 
-/// 引数を、記録にある識別キーに直す。`baseline list` は制御文字を `\u{..}` の形で見せるので、
-/// その表示をそのまま渡しても受け入れられるようにする。そのままの識別キーがあればそれを優先し、
-/// 表示が同じになる識別キーが複数あれば、どれか決められないので失敗する。
-/// どれにも当たらない引数は、そのまま返す（記録に無いことは `accept_identities` が知らせる）。
-/// 同じ識別キーは 1 つにまとめる
-fn resolve_identities(rows: &[IdentityRow], arguments: &[String]) -> Result<Vec<String>> {
+/// 引数（`baseline list` に出た形）を、元の識別キーに戻す。同じ識別キーは 1 つにまとめる。
+/// 生の識別キーと表示の両方で照合すると、`\u{9}` という名前とタブを含む名前のように、
+/// 別の識別キーを取り違えうる。表示は元に戻せる形なので、表示として読むだけにする
+fn resolve_identities(arguments: &[String]) -> Result<Vec<String>> {
     let mut resolved: Vec<String> = Vec::new();
     for argument in arguments {
-        let identity = if rows.iter().any(|row| &row.identity == argument) {
-            argument.clone()
-        } else {
-            let shown: Vec<&IdentityRow> = rows
-                .iter()
-                .filter(|row| &incident::printable(&row.identity) == argument)
-                .collect();
-            ensure!(
-                shown.len() <= 1,
-                "{argument} matches {} identities as listed; accept them with --all-reported \
-                 or by their exact text",
-                shown.len()
-            );
-            shown
-                .first()
-                .map_or_else(|| argument.clone(), |row| row.identity.clone())
-        };
+        let identity = incident::unescape_identity(argument)?;
         if !resolved.contains(&identity) {
             resolved.push(identity);
         }
@@ -674,11 +657,11 @@ pub fn baseline_accept(config: &Config, paths: &Paths, watch: &str, accept: Acce
     let mut store = Store::open(&paths.db_file())?;
     let accepted = match accept {
         Accept::Identities(arguments) => {
-            let rows = store.list_identities(&watch.name, None)?;
-            let identities = resolve_identities(&rows, &arguments)?;
+            let identities = resolve_identities(&arguments)?;
             let changed = store.accept_identities(&watch.name, &identities)?;
             for identity in &identities {
-                log::info!("{}: accepted {}", watch.name, incident::printable(identity));
+                let shown = incident::escape_identity(identity);
+                log::info!("{}: accepted {shown}", watch.name);
             }
             changed
         }
@@ -975,38 +958,18 @@ mod tests {
         assert_eq!(identity_counts(&rows), "known 1, pending 0, reported 1");
     }
 
-    /// `baseline list` に出た表示のままでも受け入れられる。同じものは 1 つにまとめる
+    /// `baseline list` に出た形のまま受け入れられる。同じものは 1 つにまとめる
     #[test]
     fn listed_identities_resolve_to_the_recorded_text() {
-        let row = |identity: &str| IdentityRow {
-            identity: identity.to_string(),
-            status: IdentityStatus::Reported,
-            first_seen: 0,
-            last_seen: 0,
-            seen_count: 1,
-        };
-        let rows = [row("name:a\nb"), row("/usr/bin/x")];
-        let listed = incident::printable("name:a\nb");
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let tab = incident::escape_identity("name:a\tb");
+        let literal = incident::escape_identity(r"name:a\u{9}b");
+        assert_ne!(tab, literal);
         assert_eq!(
-            resolve_identities(&rows, &args(&[&listed, "/usr/bin/x", "/usr/bin/x"])).unwrap(),
-            ["name:a\nb", "/usr/bin/x"]
+            resolve_identities(&args(&[&tab, &literal, r"c:\x.exe", r"c:\x.exe"])).unwrap(),
+            ["name:a\tb", r"name:a\u{9}b", r"c:\x.exe"]
         );
-        // 当たらないものはそのまま（記録に無いことはストアが知らせる）
-        assert_eq!(
-            resolve_identities(&rows, &args(&["typo"])).unwrap(),
-            ["typo"]
-        );
-        // そのままの識別キーが、別の識別キーの表示と同じなら、そのままのほうを取る
-        let literal = row(&listed);
-        let both = [row("name:a\nb"), literal];
-        assert_eq!(
-            resolve_identities(&both, &args(&[&listed])).unwrap(),
-            std::slice::from_ref(&listed)
-        );
-        // 表示が同じになる識別キーが 2 つあれば決められない
-        let ambiguous = [row("a\u{1}"), row("a\u{1}")];
-        assert!(resolve_identities(&ambiguous, &args(&[&incident::printable("a\u{1}")])).is_err());
+        assert!(resolve_identities(&args(&[r"bad\u{zz}"])).is_err());
     }
 
     #[test]
