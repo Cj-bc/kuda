@@ -58,7 +58,11 @@ pub fn running(paths: &Paths, processes: &[ProcessInfo]) -> Vec<(u32, i64)> {
             .ok()
             .and_then(|text| parse(&text))
         else {
-            // 書き込み途中かもしれないので、読めないものは触らない
+            // 書き込み途中かもしれないので、新しいものは触らない。古いものは、書き込みの途中で
+            // 異常終了した調査の残り
+            if is_stale(&entry) {
+                let _ = std::fs::remove_file(entry.path());
+            }
             continue;
         };
         if processes
@@ -210,12 +214,23 @@ mod tests {
         assert!(register(&paths, "w", &[unknown]).unwrap().is_none());
     }
 
+    /// 読めない記録は、書き込み途中かもしれないので新しいうちは残し、古くなったら消す
     #[test]
-    fn unreadable_records_are_left_alone() {
+    fn unreadable_records_are_removed_only_when_stale() {
         let (_dir, paths) = paths("garbage");
         let file = paths.data_dir.join(format!("{PREFIX}w"));
         std::fs::write(&file, "12").unwrap();
         assert!(running(&paths, &[me(1)]).is_empty());
         assert!(file.exists());
+
+        let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+        assert!(running(&paths, &[me(1)]).is_empty());
+        assert!(!file.exists());
     }
 }
