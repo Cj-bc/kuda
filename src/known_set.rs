@@ -424,15 +424,15 @@ pub fn running<'a>(
                 masquerade,
             });
         entry.members.push(process);
-        // deleted は、どれか 1 つでも削除済みの版なら付ける。代表（PID が最小のもの）だけで
-        // 決めると、collector `processes` の印と、事件の証拠の印が食い違う
-        let deleted = entry.identity.deleted || identity.deleted;
-        // 代表は PID が最小のもの。列挙の順序に結果を依存させない
-        if process.pid < entry.process.pid {
+        // 代表は、削除済みの実行ファイルで動いているものを先に、その中で PID が最小のもの。
+        // 列挙の順序に結果を依存させない。削除済みのものを先にするので、どれか 1 つでも
+        // 削除済みなら代表も削除済みになり、collector `processes` の印と事件の証拠の印が
+        // そろう。証拠のハッシュも、印の付いたそのプロセスの実行ファイルから取れる
+        let rank = |identity: &Identity, process: &ProcessInfo| (!identity.deleted, process.pid);
+        if rank(&identity, process) < rank(&entry.identity, entry.process) {
             entry.process = process;
             entry.identity = identity;
         }
-        entry.identity.deleted = deleted;
         entry.user_writable |= user_writable;
         entry.masquerade |= masquerade;
     }
@@ -1099,10 +1099,10 @@ mod tests {
         assert_eq!(c.pending[0].process.pid, 20);
     }
 
-    /// 削除済みの旧版と、置き換わった新版が同時に動いているとき、旧版が代表でなくても
-    /// deleted が付く
+    /// 削除済みの旧版と、置き換わった新版が同時に動いているとき、PID によらず旧版が代表になり
+    /// deleted が付く（印と、証拠に載るプロセスが食い違わない）
     #[test]
-    fn any_deleted_member_marks_the_identity() {
+    fn a_deleted_member_becomes_the_representative() {
         let roots = Roots::new(Os::Linux, &["/home/me"], None);
         for old_pid in [10, 20] {
             let mut old = proc(old_pid, "tool", Some("/usr/bin/tool"));
@@ -1112,8 +1112,8 @@ mod tests {
                 let running = running(&order, &[], &[], &roots);
                 let observed: Vec<_> = running.iter().collect();
                 assert_eq!(observed.len(), 1);
-                assert_eq!(observed[0].process.pid, 10);
-                assert!(observed[0].identity.deleted);
+                assert_eq!(observed[0].process.pid, old_pid);
+                assert!(observed[0].process.deleted && observed[0].identity.deleted);
             }
         }
     }
