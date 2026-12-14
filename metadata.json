@@ -1,0 +1,44 @@
+{
+  "cli_version": "0.13.2",
+  "checkpoint_id": "01M9T7HPPJGVM7P7GJQ5X9ND7G",
+  "strategy": "manual-commit",
+  "branch": "feature/process-watch",
+  "checkpoints_count": 2,
+  "files_touched": [
+    "src/commands.rs",
+    "src/incident/diff.rs",
+    "src/incident/mod.rs"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 52,
+    "cache_creation_tokens": 49784,
+    "cache_read_tokens": 5178824,
+    "output_tokens": 16995,
+    "api_call_count": 26
+  },
+  "redaction": {
+    "replacements": 2025,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "custom": 1953,
+      "entropy": 3,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    },
+    "custom_rules_active": 2
+  }
+}
