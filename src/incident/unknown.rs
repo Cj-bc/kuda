@@ -386,8 +386,11 @@ pub fn render_table(unknown: &[UnknownProcess]) -> String {
             (Some(ppid), None) => ppid.to_string(),
             (None, _) => "-".to_string(),
         };
+        // ハッシュが取れたときの補足（Windows でパスから読んだこと）も落とさない。
+        // 落とすと、動いている実行ファイルそのもののハッシュと読まれうる
         let hash = match (&item.sha256, &item.sha256_note) {
-            (Some(hash), _) => hash.clone(),
+            (Some(hash), Some(note)) => format!("{hash} ({})", untrusted_cell(note)),
+            (Some(hash), None) => hash.clone(),
             (None, Some(note)) => format!("({})", untrusted_cell(note)),
             (None, None) => "-".to_string(),
         };
@@ -614,6 +617,27 @@ mod tests {
         let json = serde_json::to_string(&item).unwrap();
         assert!(json.contains("evil|name"));
         assert!(!render_table(&[]).contains('|'));
+    }
+
+    /// Windows のハッシュはパスから読んだもの。その補足は表でもハッシュと並べる
+    #[test]
+    fn table_keeps_the_note_next_to_a_hash() {
+        let mut item = describe(
+            Os::Windows,
+            &pending(&[process(1, "a.exe", Some(r"C:\x.exe"))]),
+            &[],
+        )
+        .remove(0);
+        item.sha256 = Some("ab".repeat(32));
+        item.sha256_note = Some(PATH_HASH.to_string());
+        let table = render_table(&[item.clone()]);
+        assert!(
+            table.contains(&format!("{} (read from the path", "ab".repeat(32))),
+            "{table}"
+        );
+        item.sha256_note = None;
+        let table = render_table(&[item]);
+        assert!(table.contains(&format!("{} |", "ab".repeat(32))), "{table}");
     }
 
     /// 区切りとして働く `|`（前の `\` が偶数個）の数
