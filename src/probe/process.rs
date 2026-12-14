@@ -228,12 +228,15 @@ fn path_text(bytes: &[u8]) -> String {
 
 /// `/proc/<pid>/exe` の読み先から、削除済みの印 ` (deleted)` を分ける。
 /// 名前が本当に ` (deleted)` で終わる、削除されていないファイルもありうるので、
-/// `unlinked`（リンク数が 0 か）が分かればそれに従い、分からないときだけ印で判断する
+/// `literal_is_exe`（読み先をそのままのパスで開くと、動いている実行ファイルと同じものか）が
+/// 分かればそれに従い、分からないときだけ印で判断する。
+/// リンク数では決められない。別のハードリンクが残っていれば、実行したパスが消えていても
+/// リンク数は 0 にならない
 #[cfg(any(unix, test))]
-fn split_deleted(target: &[u8], unlinked: Option<bool>) -> (String, bool) {
+fn split_deleted(target: &[u8], literal_is_exe: Option<bool>) -> (String, bool) {
     const MARK: &[u8] = b" (deleted)";
     match target.strip_suffix(MARK) {
-        Some(rest) if unlinked != Some(false) => (path_text(rest), true),
+        Some(rest) if literal_is_exe != Some(true) => (path_text(rest), true),
         _ => (path_text(target), false),
     }
 }
@@ -286,9 +289,14 @@ mod imp {
         let exe = format!("/proc/{pid}/exe");
         let (path, deleted) = match fs::read_link(&exe) {
             Ok(target) => {
-                // リンク数 0 なら本当に削除済み。読めなければ末尾の印だけで判断する
-                let unlinked = fs::metadata(&exe).ok().map(|m| m.nlink() == 0);
-                let (path, deleted) = split_deleted(target.as_os_str().as_bytes(), unlinked);
+                // 読み先のパスが、動いている実行ファイルと同じ inode なら削除されていない。
+                // 動いている実行ファイルを調べられなければ、末尾の印だけで判断する
+                let literal_is_exe = fs::metadata(&exe).ok().map(|running| {
+                    fs::metadata(&target).is_ok_and(|literal| {
+                        literal.dev() == running.dev() && literal.ino() == running.ino()
+                    })
+                });
+                let (path, deleted) = split_deleted(target.as_os_str().as_bytes(), literal_is_exe);
                 (Some(path), deleted)
             }
             Err(_) => (None, false),
@@ -510,17 +518,16 @@ mod tests {
         assert!(same_start(first, Some(me(enumerate().unwrap()))));
     }
 
-    /// 別のパスは別の文字列になる。UTF-8 のパスで `\` を含まないものは、そのまま
     #[test]
-    fn deleted_is_told_by_the_link_count_when_known() {
-        // リンク数 0: 本当に削除済み
+    fn deleted_is_told_by_whether_the_literal_path_is_the_executable() {
+        // 読み先をそのまま開くと別物か無い: 削除済み（別のハードリンクが残っていても）
         assert_eq!(
-            split_deleted(b"/usr/bin/x (deleted)", Some(true)),
+            split_deleted(b"/usr/bin/x (deleted)", Some(false)),
             ("/usr/bin/x".to_string(), true)
         );
-        // リンク数が残っている: 名前が本当に ` (deleted)` で終わるだけのファイル
+        // そのまま開くと同じ実行ファイル: 名前が本当に ` (deleted)` で終わるだけのファイル
         assert_eq!(
-            split_deleted(b"/tmp/x (deleted)", Some(false)),
+            split_deleted(b"/tmp/x (deleted)", Some(true)),
             ("/tmp/x (deleted)".to_string(), false)
         );
         // 分からなければ印で判断する
@@ -529,11 +536,12 @@ mod tests {
             ("/usr/bin/x".to_string(), true)
         );
         assert_eq!(
-            split_deleted(b"/usr/bin/x", Some(true)),
+            split_deleted(b"/usr/bin/x", Some(false)),
             ("/usr/bin/x".to_string(), false)
         );
     }
 
+    /// 別のパスは別の文字列になる。UTF-8 のパスで `\` を含まないものは、そのまま
     #[test]
     fn paths_stay_distinct_when_they_are_not_utf8() {
         assert_eq!(path_text(b"/usr/bin/tool"), "/usr/bin/tool");

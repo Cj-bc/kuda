@@ -29,7 +29,7 @@ fn normalize_basic(os: Os, path: &str) -> String {
             let path = path.strip_prefix(r"\\?\").unwrap_or(path);
             path.replace('/', "\\").to_ascii_lowercase()
         }
-        // 削除済みの印 ` (deleted)` は、列挙の時点でリンク数を見て外してある
+        // 削除済みの印 ` (deleted)` は、列挙の時点で、読み先が実行ファイルそのものかを見て外してある
         // （名前が本当にそう終わるファイルと区別するため）
         Os::Linux => path.to_string(),
     }
