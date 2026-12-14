@@ -64,7 +64,7 @@ pub fn collect(paths: &Paths) -> Result<Value> {
     let before = enumerate()?;
     let listeners = imp::listeners()?;
     let processes = enumerate()?;
-    let listeners = only_stable_owners(listeners, &stable_pids(Os::current(), &before, &processes));
+    let listeners = only_stable_owners(listeners, &stable_pids(&before, &processes));
     let excluded = excluded_pids(
         &processes,
         &investigation::excluded_roots(paths, &processes),
@@ -77,14 +77,14 @@ pub fn collect(paths: &Paths) -> Result<Value> {
 /// 2 回の列挙のどちらにも、同じ起動時刻でいた PID。
 /// Windows の保護プロセスなど起動時刻を読めないものは、名前とパスが同じなら同じとみなす
 /// （そうしないと、システムのサービスの待ち受けがすべて持ち主不明になる）
-fn stable_pids(os: Os, before: &[ProcessInfo], after: &[ProcessInfo]) -> HashSet<u32> {
+fn stable_pids(before: &[ProcessInfo], after: &[ProcessInfo]) -> HashSet<u32> {
     after
         .iter()
         .filter(|p| {
             before.iter().any(|q| {
                 q.pid == p.pid
                     && match q.started {
-                        Some(started) => probe::same_start(os, started, p.started),
+                        Some(started) => probe::same_start(started, p.started),
                         None => p.started.is_none() && q.name == p.name && q.path == p.path,
                     }
             })
@@ -107,7 +107,7 @@ fn only_stable_owners(listeners: Vec<Listener>, stable: &HashSet<u32>) -> Vec<Li
 /// kuda 自身と調査プロセス（と子孫）の PID。processes collector や分類と同じく、
 /// それらの待ち受けは入れない
 fn excluded_pids(processes: &[ProcessInfo], roots: &[(u32, i64)]) -> HashSet<u32> {
-    let kept: HashSet<u32> = known_set::without_descendants(Os::current(), processes, roots)
+    let kept: HashSet<u32> = known_set::without_descendants(processes, roots)
         .iter()
         .map(|p| p.pid)
         .collect();
@@ -604,7 +604,7 @@ mod tests {
 
         let before = [sshd.clone(), reused, protected.clone()];
         let after = [sshd, replacement, protected];
-        let stable = stable_pids(Os::Linux, &before, &after);
+        let stable = stable_pids(&before, &after);
         let kept = only_stable_owners(
             vec![
                 listener("tcp", any, 22, &[22]),

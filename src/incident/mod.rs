@@ -423,6 +423,7 @@ mod tests {
             parent_identity: None,
             user: None,
             started: Some(100),
+            start_key: None,
             flags: vec!["user_writable"],
             sha256: None,
             sha256_note: Some("cannot open".to_string()),

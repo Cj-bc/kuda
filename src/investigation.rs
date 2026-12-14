@@ -5,7 +5,6 @@
 //! プロセスの監視が kuda 自身の仲間として除外できるようにする。
 
 use crate::known_set;
-use crate::os::Os;
 use crate::paths::Paths;
 use crate::probe::{self, ProcessInfo};
 use anyhow::{Context, Result};
@@ -64,7 +63,7 @@ pub fn running(paths: &Paths, processes: &[ProcessInfo]) -> Vec<(u32, i64)> {
         };
         if processes
             .iter()
-            .any(|p| p.pid == root.0 && probe::same_start(Os::current(), root.1, p.started))
+            .any(|p| p.pid == root.0 && probe::same_start(root.1, p.started))
         {
             roots.push(root);
         } else if is_stale(&entry) {
@@ -123,6 +122,7 @@ mod tests {
             path: None,
             user: None,
             started: Some(started),
+            started_at: None,
             kernel_thread: false,
             deleted: false,
         }
@@ -147,9 +147,7 @@ mod tests {
         // 消さない。列挙の直後に始まった調査の記録かもしれない
         assert!(registration.0.exists());
         assert_eq!(running(&paths, &[me(42)]).len(), 1);
-        // Linux では列挙ごとに 1 秒ずれうる（btime）ので、1 秒差は同じプロセスとみなす
-        let tolerated = usize::from(Os::current() == Os::Linux);
-        assert_eq!(running(&paths, &[me(43)]).len(), tolerated);
+        assert!(running(&paths, &[me(43)]).is_empty());
         std::mem::forget(registration);
     }
 

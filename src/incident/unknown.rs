@@ -41,7 +41,12 @@ pub struct UnknownProcess {
     pub ppid: Option<u32>,
     pub parent_identity: Option<String>,
     pub user: Option<String>,
+    /// 起動時刻（Unix 秒）
     pub started: Option<i64>,
+    /// 同じプロセスかを確かめるための起動時刻（`ProcessInfo::started`）。OS ごとに単位が
+    /// 違い、読む側の役に立たないので JSON には出さない
+    #[serde(skip)]
+    pub start_key: Option<i64>,
     pub flags: Vec<&'static str>,
     /// 実行ファイルの SHA-256。取れなければ null で、理由を `sha256_note` に書く
     pub sha256: Option<String>,
@@ -88,7 +93,8 @@ pub fn describe(
                 ppid: process.ppid,
                 parent_identity: parent.map(|identity| identity.key),
                 user: process.user.clone(),
-                started: process.started,
+                started: process.started_at,
+                start_key: process.started,
                 flags,
                 sha256: None,
                 sha256_note: None,
@@ -122,11 +128,9 @@ pub fn enrich(
     }
 
     let still_running = |list: &[ProcessInfo], item: &UnknownProcess| {
-        item.started.is_some_and(|started| {
+        item.start_key.is_some_and(|started| {
             list.iter().any(|p| {
-                p.pid == item.pid
-                    && probe::same_start(os, started, p.started)
-                    && p.path == item.path
+                p.pid == item.pid && probe::same_start(started, p.started) && p.path == item.path
             })
         })
     };
@@ -543,7 +547,7 @@ mod tests {
         // Windows はパスで読んだことを添える（読み込まれた実行ファイルそのものとは限らない）
         assert_eq!(item.sha256_note.as_deref(), Some(PATH_HASH));
 
-        // Windows の作成時刻はずれないので、1 秒の差でも別のプロセスとみなす
+        // 起動時刻はずれないので、わずかな差でも別のプロセスとみなす
         let mut drifted = original.clone();
         drifted.started = Some(101);
 

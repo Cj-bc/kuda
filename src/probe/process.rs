@@ -1,6 +1,5 @@
 //! kind = "process": 動いているプロセスの列挙。判定や学習はここでは行わない。
 
-use crate::os::Os;
 use anyhow::Result;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -11,8 +10,14 @@ pub struct ProcessInfo {
     /// 正規化前の実行ファイルのパス。保護プロセスなどで取れないときは None
     pub path: Option<String>,
     pub user: Option<String>,
-    /// Unix 秒
+    /// 起動時刻を、OS が持つ単位のまま表したもの。同じプロセスか（PID の再利用でないか）と、
+    /// 親が子より先に起動したかを比べるためだけに使う。Linux は起動からの clock tick、
+    /// Windows は FILETIME（100ns 単位）。壁時計から作ると、時刻の補正（NTP のステップなど）で
+    /// 全プロセスの値がずれ、同じプロセスと分からなくなる。Windows を秒に丸めると、
+    /// 同じ 1 秒のうちに再利用された PID を区別できない
     pub started: Option<i64>,
+    /// 起動時刻（Unix 秒）。表示のためだけに使い、比べない
+    pub started_at: Option<i64>,
     /// Linux のカーネルスレッド（stat の flags に PF_KTHREAD）。Windows では常に false
     pub kernel_thread: bool,
     /// Linux で、実行ファイルが削除済み（置き換えられた古い版など）。`path` からは
@@ -25,13 +30,10 @@ pub fn enumerate() -> Result<Vec<ProcessInfo>> {
     imp::enumerate()
 }
 
-/// 別々の列挙で見た起動時刻が、同じプロセスのものか。
-/// Linux の起動時刻は、起動からの経過と、読むたびに計算される起動時刻（btime）から作るので、
-/// 列挙をまたぐと 1 秒ずれうる。同じ 1 秒のうちに同じ PID が再利用されることは考えない。
-/// Windows の作成時刻はカーネルが持つ値そのものでずれないので、ぴったり比べる
-pub fn same_start(os: Os, recorded: i64, seen: Option<i64>) -> bool {
-    let tolerance = if os == Os::Linux { 1 } else { 0 };
-    seen.is_some_and(|seen| (seen - recorded).abs() <= tolerance)
+/// 別々の列挙で見た起動時刻（`ProcessInfo::started`）が、同じプロセスのものか。
+/// どちらの OS でもカーネルが持つ値そのもので、列挙をまたいでもずれないので、ぴったり比べる
+pub fn same_start(recorded: i64, seen: Option<i64>) -> bool {
+    seen == Some(recorded)
 }
 
 #[cfg(windows)]
@@ -97,6 +99,7 @@ mod imp {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
             .ok()
             .map(Handle);
+        let created = handle.as_ref().and_then(|h| creation_time(h.0));
         ProcessInfo {
             pid,
             // PID 0（System Idle）は親を持たない
@@ -104,7 +107,8 @@ mod imp {
             name: String::from_utf16_lossy(&entry.szExeFile[..len]),
             path: handle.as_ref().and_then(|h| image_path(h.0)),
             user: None,
-            started: handle.as_ref().and_then(|h| start_time(h.0)),
+            started: created,
+            started_at: created.map(|ticks| ticks / 10_000_000 - FILETIME_UNIX_OFFSET_SECS),
             kernel_thread: false,
             deleted: false,
         }
@@ -126,13 +130,14 @@ mod imp {
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
-    fn start_time(process: HANDLE) -> Option<i64> {
+    /// 作成時刻の FILETIME（1601-01-01 からの 100ns 単位）。丸めずに返す
+    fn creation_time(process: HANDLE) -> Option<i64> {
         let mut created = FILETIME::default();
         let mut unused = [FILETIME::default(); 3];
         let [exited, kernel, user] = &mut unused;
         unsafe { GetProcessTimes(process, &mut created, exited, kernel, user) }.ok()?;
         let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        Some((ticks / 10_000_000) as i64 - FILETIME_UNIX_OFFSET_SECS)
+        i64::try_from(ticks).ok()
     }
 }
 
@@ -173,7 +178,8 @@ mod imp {
     use std::os::unix::fs::MetadataExt;
 
     pub fn enumerate() -> Result<Vec<ProcessInfo>> {
-        let boot_time = boot_time().context("cannot read btime from /proc/stat")?;
+        // 表示用の起動時刻にだけ使う。読めなくても比較には困らない
+        let boot_time = boot_time();
         let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
         let users = read_users();
 
@@ -197,7 +203,7 @@ mod imp {
 
     fn describe(
         pid: u32,
-        boot_time: i64,
+        boot_time: Option<i64>,
         ticks_per_sec: u64,
         users: &[(u32, String)],
     ) -> Option<ProcessInfo> {
@@ -227,7 +233,9 @@ mod imp {
             name: stat.name,
             path,
             user,
-            started: Some(boot_time + (stat.start_ticks / ticks_per_sec) as i64),
+            started: i64::try_from(stat.start_ticks).ok(),
+            // btime は壁時計から計算されるので、時刻の補正でずれる。表示にしか使わない
+            started_at: boot_time.map(|boot| boot + (stat.start_ticks / ticks_per_sec) as i64),
             kernel_thread: stat.kernel_thread,
             deleted,
         })
@@ -361,7 +369,8 @@ mod tests {
         );
 
         let now = chrono::Utc::now().timestamp();
-        let started = me.started.expect("own start time is readable");
+        assert!(me.started.is_some());
+        let started = me.started_at.expect("own start time is readable");
         assert!(started <= now + 1 && started > now - 24 * 3600, "{started}");
         assert!(me.ppid.is_some_and(|ppid| ppid != 0));
     }
@@ -387,12 +396,24 @@ mod tests {
     }
 
     #[test]
-    fn start_times_drift_by_a_second_only_on_linux() {
-        assert!(same_start(Os::Linux, 100, Some(101)));
-        assert!(!same_start(Os::Linux, 100, Some(102)));
-        assert!(same_start(Os::Windows, 100, Some(100)));
-        assert!(!same_start(Os::Windows, 100, Some(101)));
-        assert!(!same_start(Os::Linux, 100, None));
+    fn start_times_are_compared_exactly() {
+        assert!(same_start(100, Some(100)));
+        assert!(!same_start(100, Some(101)));
+        assert!(!same_start(100, None));
+    }
+
+    /// 2 回の列挙で、同じプロセスの起動時刻は変わらない
+    #[test]
+    fn start_times_are_stable_across_enumerations() {
+        let me = |list: Vec<ProcessInfo>| {
+            list.into_iter()
+                .find(|p| p.pid == std::process::id())
+                .unwrap()
+                .started
+                .unwrap()
+        };
+        let first = me(enumerate().unwrap());
+        assert!(same_start(first, Some(me(enumerate().unwrap()))));
     }
 
     /// 別のパスは別の文字列になる。UTF-8 のパスで `\` を含まないものは、そのまま
