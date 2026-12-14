@@ -5,6 +5,7 @@
 //! プロセスの監視が kuda 自身の仲間として除外できるようにする。
 
 use crate::known_set;
+use crate::os::Os;
 use crate::paths::Paths;
 use crate::probe::{self, ProcessInfo};
 use anyhow::{Context, Result};
@@ -49,6 +50,12 @@ pub fn running(paths: &Paths, processes: &[ProcessInfo]) -> Vec<(u32, i64)> {
     let Ok(entries) = std::fs::read_dir(&paths.data_dir) else {
         return Vec::new();
     };
+    // 記録はどのプロセスでも書けるので、記録の PID が kuda でなければ信じない。
+    // 信じると、記録を書くだけで自分のプロセスツリーを監視から隠せる
+    let own_path = processes
+        .iter()
+        .find(|p| p.pid == std::process::id())
+        .and_then(|p| p.path.as_deref());
     let mut roots = Vec::new();
     for entry in entries.flatten() {
         if !entry.file_name().to_string_lossy().starts_with(PREFIX) {
@@ -65,17 +72,48 @@ pub fn running(paths: &Paths, processes: &[ProcessInfo]) -> Vec<(u32, i64)> {
             }
             continue;
         };
-        if processes
+        let alive = processes
             .iter()
-            .any(|p| p.pid == root.0 && probe::same_start(root.1, p.started))
-        {
-            roots.push(root);
+            .find(|p| p.pid == root.0 && probe::same_start(root.1, p.started));
+        if let Some(process) = alive {
+            if is_kuda(own_path, process.path.as_deref()) {
+                roots.push(root);
+            } else {
+                log::warn!(
+                    "ignoring investigation record {}: PID {} is not kuda",
+                    entry.path().display(),
+                    root.0
+                );
+            }
         } else if is_stale(&entry) {
             // 消せなくても、次の回にまた試す
             let _ = std::fs::remove_file(entry.path());
         }
     }
     roots
+}
+
+/// `path` が、自分と同じディレクトリの kuda か kudaw か。調査は check と同じ実行ファイルで
+/// 起動されるが、手で `kuda diagnose` を走らせることもあるので、同じ場所の 2 つを認める。
+/// どちらかのパスが分からなければ確かめられないので、認めない
+fn is_kuda(own_path: Option<&str>, path: Option<&str>) -> bool {
+    let (Some(own), Some(path)) = (own_path, path) else {
+        return false;
+    };
+    let (own, path) = (std::path::Path::new(own), std::path::Path::new(path));
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase());
+    let same_dir = match Os::current() {
+        // Windows のパスは大文字小文字を区別しない
+        Os::Windows => {
+            let lower =
+                |p: &std::path::Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
+            lower(own) == lower(path)
+        }
+        Os::Linux => own.parent() == path.parent(),
+    };
+    same_dir && matches!(stem.as_deref(), Some("kuda" | "kudaw"))
 }
 
 /// 調査は長くても数十分で終わる（バックエンドの制限時間）。それより十分古い記録は、
@@ -123,7 +161,7 @@ mod tests {
             pid: std::process::id(),
             ppid: None,
             name: "kuda".to_string(),
-            path: None,
+            path: Some("/opt/kuda/kuda".to_string()),
             user: None,
             started: Some(started),
             started_at: None,
@@ -203,7 +241,40 @@ mod tests {
         let registration = register(&paths, "w", &[me(42)]).unwrap().unwrap();
         drop(registration);
         assert!(other.exists());
-        assert_eq!(running(&paths, &[investigator]), [(7, 99)]);
+        assert_eq!(running(&paths, &[me(42), investigator]), [(7, 99)]);
+    }
+
+    /// 記録は誰でも書けるので、kuda でないプロセスの記録は信じない（監視から隠せてしまう）
+    #[test]
+    fn records_of_processes_other_than_kuda_are_ignored() {
+        let (_dir, paths) = paths("forged");
+        std::fs::write(paths.data_dir.join(format!("{PREFIX}w-7")), "7 99").unwrap();
+        let process = |path: &str| ProcessInfo {
+            pid: 7,
+            started: Some(99),
+            path: Some(path.to_string()),
+            ..me(0)
+        };
+        let check = |path: &str| running(&paths, &[me(42), process(path)]);
+        assert_eq!(check("/opt/kuda/kudaw"), [(7, 99)]);
+        assert!(check("/tmp/evil").is_empty());
+        assert!(check("/tmp/kuda").is_empty());
+        // 自分のパスが分からなければ確かめられない
+        let mut unknown = me(42);
+        unknown.path = None;
+        assert!(running(&paths, &[unknown, process("/opt/kuda/kuda")]).is_empty());
+    }
+
+    #[test]
+    fn kuda_binaries_are_told_by_directory_and_name() {
+        let own = Some(r"C:\Program Files\Kuda\kudaw.exe");
+        assert_eq!(
+            is_kuda(own, Some(r"c:\program files\kuda\KUDA.EXE")),
+            Os::current() == Os::Windows
+        );
+        assert!(!is_kuda(own, Some(r"C:\Program Files\Kuda\other.exe")));
+        assert!(!is_kuda(own, None));
+        assert!(is_kuda(Some("/opt/kuda/kuda"), Some("/opt/kuda/kudaw")));
     }
 
     #[test]
