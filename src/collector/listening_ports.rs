@@ -68,11 +68,7 @@ pub fn collect(paths: &Paths) -> Result<Value> {
         &processes,
         &investigation::excluded_roots(paths, &processes),
     );
-    // 除外を先に行う。確かめられない持ち主を先に外すと、除外対象と、確かめられなかった
-    // 別のプロセスが共有するソケットで除外対象だけが残り、生きている待ち受けごと消える。
-    // 丸ごと除くのは、表に載っていた持ち主が全員除外対象のときだけにする
-    let listeners = without_excluded(listeners, &excluded);
-    let listeners = only_stable_owners(listeners, &stable_pids(&before, &processes));
+    let listeners = trusted_owners(listeners, &stable_pids(&before, &processes), &excluded);
     let identities = identities(Os::current(), &processes);
     Ok(render(&listeners, &identities, &imp::ephemeral_ports()))
 }
@@ -96,13 +92,33 @@ fn stable_pids(before: &[ProcessInfo], after: &[ProcessInfo]) -> HashSet<u32> {
         .collect()
 }
 
-/// 確かめられなかった持ち主を外す。全員が外れた待ち受けは、持ち主の分からないものとして残す
-fn only_stable_owners(listeners: Vec<Listener>, stable: &HashSet<u32>) -> Vec<Listener> {
+/// 持ち主のうち、表を読む前後で同じプロセスだと確かめられ（`stable`）、除外対象でない
+/// ものだけを残す。持ち主が全員外れた待ち受けは、持ち主の分からないものとして残す。
+///
+/// 待ち受けを丸ごと除くのは、持ち主が全員、確かめられた除外対象（kuda 自身と調査）の
+/// ときだけ。確かめられない持ち主は、終わった後に PID が除外対象に再利用されたのかも
+/// しれず、逆に除外対象と共有していた別のプロセスかもしれない。どちらでも、生きている
+/// 待ち受けを消さないよう、除外にも持ち主にも使わない。
+/// 除外対象と共有しているソケットに除外対象を残すと、調査が動いているかどうかで差分が
+/// 変わるので、除外対象は持ち主から外す
+fn trusted_owners(
+    listeners: Vec<Listener>,
+    stable: &HashSet<u32>,
+    excluded: &HashSet<u32>,
+) -> Vec<Listener> {
     listeners
         .into_iter()
-        .map(|mut l| {
-            l.pids.retain(|pid| stable.contains(pid));
-            l
+        .filter_map(|mut l| {
+            let only_excluded = !l.pids.is_empty()
+                && l.pids
+                    .iter()
+                    .all(|pid| stable.contains(pid) && excluded.contains(pid));
+            if only_excluded {
+                return None;
+            }
+            l.pids
+                .retain(|pid| stable.contains(pid) && !excluded.contains(pid));
+            Some(l)
         })
         .collect()
 }
@@ -118,22 +134,6 @@ fn excluded_pids(processes: &[ProcessInfo], roots: &[(u32, i64)]) -> HashSet<u32
         .iter()
         .map(|p| p.pid)
         .filter(|pid| !kept.contains(pid))
-        .collect()
-}
-
-/// 除外対象の持ち主を外す。持ち主がすべて除外対象の待ち受けは丸ごと除く。
-/// 除外対象と共有しているソケットに除外対象を残すと、調査が動いているかどうかで差分が変わる。
-/// 持ち主の分からないものは残す
-fn without_excluded(listeners: Vec<Listener>, excluded: &HashSet<u32>) -> Vec<Listener> {
-    listeners
-        .into_iter()
-        .filter_map(|mut l| {
-            if l.pids.is_empty() {
-                return Some(l);
-            }
-            l.pids.retain(|pid| !excluded.contains(pid));
-            (!l.pids.is_empty()).then_some(l)
-        })
         .collect()
 }
 
@@ -608,31 +608,39 @@ mod tests {
         let before = [sshd.clone(), reused, protected.clone()];
         let after = [sshd, replacement, protected];
         let stable = stable_pids(&before, &after);
-        let kept = only_stable_owners(
+        let kept = trusted_owners(
             vec![
                 listener("tcp", any, 22, &[22]),
                 listener("tcp", any, 9999, &[30]),
                 listener("tcp", any, 135, &[4]),
             ],
             &stable,
+            &HashSet::new(),
         );
         let owners: Vec<&[u32]> = kept.iter().map(|l| l.pids.as_slice()).collect();
         assert_eq!(owners, [&[22][..], &[], &[4]]);
     }
 
-    /// 除外対象と、確かめられなかった別のプロセスが共有するソケットは、持ち主不明として残る
-    /// （`collect` と同じく、除外を先に、確かめを後に行う）
+    /// 確かめられない持ち主がいる待ち受けは、除外対象が絡んでも消さない
     #[test]
-    fn a_socket_shared_with_an_unverified_owner_is_kept() {
+    fn unverified_owners_never_remove_a_listener() {
         let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        let excluded = HashSet::from([101]);
+        let excluded = HashSet::from([101, 102]);
+        // 101 は確かめられた除外対象。55 と 102 は確かめられない（102 は終わった持ち主の
+        // PID を、除外対象が再利用したのかもしれない）
         let stable = HashSet::from([101]);
-        let kept = only_stable_owners(
-            without_excluded(vec![listener("tcp", any, 9000, &[101, 55])], &excluded),
+        let kept = trusted_owners(
+            vec![
+                listener("tcp", any, 9000, &[101, 55]),
+                listener("tcp", any, 9001, &[102]),
+                listener("tcp", any, 9002, &[101]),
+            ],
             &stable,
+            &excluded,
         );
-        assert_eq!(kept.len(), 1);
-        assert!(kept[0].pids.is_empty());
+        let ports: Vec<u16> = kept.iter().map(|l| l.port).collect();
+        assert_eq!(ports, [9000, 9001]);
+        assert!(kept.iter().all(|l| l.pids.is_empty()));
     }
 
     /// リンクローカルの同じアドレスでも、インターフェースが違えば別の待ち受け
@@ -659,13 +667,15 @@ mod tests {
         agent.started = Some(6);
         let sshd = process(22, "sshd", Some("/usr/sbin/sshd"));
         let excluded = excluded_pids(&[kuda, agent, sshd], &[(100, 5)]);
-        let kept = without_excluded(
+        let stable = HashSet::from([100, 101, 22]);
+        let kept = trusted_owners(
             vec![
                 listener("tcp", any, 9000, &[101]),
                 listener("tcp", any, 22, &[22]),
                 listener("tcp", any, 8080, &[101, 22]),
                 listener("tcp", any, 7000, &[]),
             ],
+            &stable,
             &excluded,
         );
         let ports: Vec<u16> = kept.iter().map(|l| l.port).collect();
