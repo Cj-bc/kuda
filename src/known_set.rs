@@ -100,6 +100,19 @@ fn is_version_element(element: &str) -> bool {
     }
 }
 
+/// 設定の `ignore` と `expected` のパターンを、識別キーと同じ規則で正規化する。
+/// 識別キーではバージョン要素が `*` に置き換わっているので、`C:\App\1.2.3\app.exe` と
+/// 書いたパターンは、そのままではどの識別キーにも当たらない（`expected` は永久に missing、
+/// `ignore` は黙って効かない）。正規化すると `*` になり、識別キーの `*` に当たる。
+/// `name:` のパターンは名前と比べるので、そのまま
+pub fn normalize_pattern(os: Os, pattern: &str) -> String {
+    if pattern.starts_with("name:") {
+        pattern.to_string()
+    } else {
+        normalize_path(os, pattern).key
+    }
+}
+
 /// Linux のカーネルスレッドか。判定は列挙時に stat の flags で済ませてある。
 /// PID 2 を kthreadd とみなすと、PID の名前空間の中で PID 2 になった普通のサービスが、
 /// 実行ファイルのパスを読めないだけで監視から消える。Windows では常に false
@@ -368,12 +381,15 @@ pub struct Observed<'a> {
 
 /// 今 動いているプロセスを識別キーごとにまとめたもの。ストアに触れずに作れるので、
 /// 学習する前提と、しない前提の 2 回分類するときも 1 回作れば済む
-pub struct Running<'a>(BTreeMap<String, Observed<'a>>);
+pub struct Running<'a> {
+    os: Os,
+    observed: BTreeMap<String, Observed<'a>>,
+}
 
 impl<'a> Running<'a> {
     /// 識別キーの昇順。collector `processes` が、分類と同じ判定でスナップショットを作るために使う
     pub fn iter(&self) -> impl Iterator<Item = &Observed<'a>> {
-        self.0.values()
+        self.observed.values()
     }
 }
 
@@ -386,6 +402,7 @@ pub fn running<'a>(
     roots: &Roots,
 ) -> Running<'a> {
     let os = roots.os;
+    let ignore: Vec<String> = ignore.iter().map(|g| normalize_pattern(os, g)).collect();
     let mut observed: BTreeMap<String, Observed> = BTreeMap::new();
     for process in without_descendants(processes, excluded) {
         let Some(identity) = identify(os, process) else {
@@ -419,7 +436,7 @@ pub fn running<'a>(
         entry.user_writable |= user_writable;
         entry.masquerade |= masquerade;
     }
-    Running(observed)
+    Running { os, observed }
 }
 
 /// 動いているプロセスを既知の集合と照らして分類する。ストアは読むだけ。
@@ -434,7 +451,7 @@ pub fn classify(
     now: i64,
     learn: bool,
 ) -> Result<Classification> {
-    let observed = &running.0;
+    let observed = &running.observed;
     let started = store.learning_started(watch)?.unwrap_or(now);
     let learning = now < started.saturating_add(spec.learn_for.as_secs() as i64);
     let statuses = store.identity_statuses(watch)?;
@@ -467,6 +484,7 @@ pub fn classify(
     let missing = spec
         .expected
         .iter()
+        .map(|g| normalize_pattern(running.os, g))
         .filter(|g| !observed.keys().any(|key| glob_match(g, key)))
         .count();
     let mut metrics = Variables::new();
@@ -1098,6 +1116,36 @@ mod tests {
                 assert!(observed[0].identity.deleted);
             }
         }
+    }
+
+    /// 設定のパターンにバージョンを書いても、識別キーと同じ規則で `*` になって当たる
+    #[test]
+    fn patterns_with_versions_match_normalized_keys() {
+        let pattern = r"C:\Program Files\App\1.2.3\app.exe";
+        assert_eq!(
+            normalize_pattern(Os::Windows, pattern),
+            r"c:\program files\app\*\app.exe"
+        );
+        let key = normalize_path(Os::Windows, r"C:\Program Files\App\1.2.4\app.exe").key;
+        assert!(glob_match(&normalize_pattern(Os::Windows, pattern), &key));
+        assert_eq!(normalize_pattern(Os::Windows, "name:Foo"), "name:Foo");
+        assert_eq!(
+            normalize_pattern(Os::Linux, "/opt/*/v2.0/bin"),
+            "/opt/*/*/bin"
+        );
+
+        let procs = [proc(
+            1,
+            "app.exe",
+            Some(r"C:\Program Files\App\1.2.4\app.exe"),
+        )];
+        let roots = Roots::new(Os::Windows, &[r"C:\Users\alice"], Some(r"C:\Windows"));
+        assert_eq!(
+            running(&procs, &[], &[pattern.to_string()], &roots)
+                .iter()
+                .count(),
+            0
+        );
     }
 
     #[test]
