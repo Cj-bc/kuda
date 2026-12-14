@@ -100,17 +100,17 @@ fn is_version_element(element: &str) -> bool {
     }
 }
 
-/// 設定の `ignore` と `expected` のパターンを、識別キーと同じ規則で正規化する。
-/// 識別キーではバージョン要素が `*` に置き換わっているので、`C:\App\1.2.3\app.exe` と
-/// 書いたパターンは、そのままではどの識別キーにも当たらない（`expected` は永久に missing、
-/// `ignore` は黙って効かない）。正規化すると `*` になり、識別キーの `*` に当たる。
-/// `name:` のパターンは名前と比べるので、そのまま
-pub fn normalize_pattern(os: Os, pattern: &str) -> String {
-    if pattern.starts_with("name:") {
-        pattern.to_string()
-    } else {
-        normalize_path(os, pattern).key
-    }
+/// 設定の `ignore` と `expected` のパターンが、このプロセスに当たるか。
+/// 識別キー（バージョン要素が `*` に置き換わったもの）と、実際のパス（バージョンを
+/// 置き換える前）のどちらかに当たればよい。識別キーだけと比べると、`C:\App\1.2.3\app.exe`
+/// や `C:\App\app-*\app.exe` のようにバージョンの位置を書いたパターンがどれにも当たらない。
+/// パターンのほうを正規化すると、書かれた `1.2` が `*` になり、関係ないディレクトリまで
+/// 当たってしまう
+pub fn pattern_matches(os: Os, pattern: &str, identity: &str, path: Option<&str>) -> bool {
+    glob_match(pattern, identity)
+        || path.is_some_and(|path| {
+            glob_match(&normalize_basic(os, pattern), &normalize_basic(os, path))
+        })
 }
 
 /// Linux のカーネルスレッドか。判定は列挙時に stat の flags で済ませてある。
@@ -402,16 +402,18 @@ pub fn running<'a>(
     roots: &Roots,
 ) -> Running<'a> {
     let os = roots.os;
-    let ignore: Vec<String> = ignore.iter().map(|g| normalize_pattern(os, g)).collect();
     let mut observed: BTreeMap<String, Observed> = BTreeMap::new();
     for process in without_descendants(processes, excluded) {
         let Some(identity) = identify(os, process) else {
             continue;
         };
-        if ignore.iter().any(|g| glob_match(g, &identity.key)) {
+        let path = process.path.as_deref();
+        if ignore
+            .iter()
+            .any(|g| pattern_matches(os, g, &identity.key, path))
+        {
             continue;
         }
-        let path = process.path.as_deref();
         let masquerade = is_masquerade(roots, &process.name, path);
         let user_writable = path.is_some_and(|p| is_user_writable(roots, p));
         let entry = observed
@@ -484,8 +486,13 @@ pub fn classify(
     let missing = spec
         .expected
         .iter()
-        .map(|g| normalize_pattern(running.os, g))
-        .filter(|g| !observed.keys().any(|key| glob_match(g, key)))
+        .filter(|g| {
+            !observed.values().any(|o| {
+                o.members
+                    .iter()
+                    .any(|p| pattern_matches(running.os, g, &o.identity.key, p.path.as_deref()))
+            })
+        })
         .count();
     let mut metrics = Variables::new();
     metrics.insert(metrics::UNKNOWN.to_string(), pending.len() as f64);
@@ -1118,34 +1125,47 @@ mod tests {
         }
     }
 
-    /// 設定のパターンにバージョンを書いても、識別キーと同じ規則で `*` になって当たる
+    /// パターンは識別キーか実際のパスのどちらかに当たればよい。バージョンの位置を書いた
+    /// パターンは実際のパスに当たり、書かれたバージョンは文字どおりに比べる
     #[test]
-    fn patterns_with_versions_match_normalized_keys() {
-        let pattern = r"C:\Program Files\App\1.2.3\app.exe";
-        assert_eq!(
-            normalize_pattern(Os::Windows, pattern),
-            r"c:\program files\app\*\app.exe"
-        );
-        let key = normalize_path(Os::Windows, r"C:\Program Files\App\1.2.4\app.exe").key;
-        assert!(glob_match(&normalize_pattern(Os::Windows, pattern), &key));
-        assert_eq!(normalize_pattern(Os::Windows, "name:Foo"), "name:Foo");
-        assert_eq!(
-            normalize_pattern(Os::Linux, "/opt/*/v2.0/bin"),
-            "/opt/*/*/bin"
-        );
+    fn patterns_match_the_key_or_the_actual_path() {
+        let path = r"C:\Program Files\App\1.2.4\app.exe";
+        let key = normalize_path(Os::Windows, path).key;
+        let matches = |pattern| pattern_matches(Os::Windows, pattern, &key, Some(path));
+        assert!(matches(r"c:\program files\app\*\app.exe"));
+        assert!(matches(r"C:\Program Files\App\1.2.4\app.exe"));
+        assert!(matches(r"C:\Program Files\App\1.2.*\app.exe"));
+        assert!(matches(r"C:/Program Files/App/1.2.4/app.exe"));
+        // 書かれたバージョンは `*` にならない。別の版や別のディレクトリには当たらない
+        assert!(!matches(r"C:\Program Files\App\1.2.3\app.exe"));
+        let custom = r"C:\Program Files\App\custom\app.exe";
+        let custom_key = normalize_path(Os::Windows, custom).key;
+        assert!(!pattern_matches(
+            Os::Windows,
+            r"C:\Program Files\App\1.2.4\app.exe",
+            &custom_key,
+            Some(custom)
+        ));
+        let app = "/opt/app-2.1/bin/tool";
+        let app_key = normalize_path(Os::Linux, app).key;
+        assert!(pattern_matches(
+            Os::Linux,
+            "/opt/app-*/bin/tool",
+            &app_key,
+            Some(app)
+        ));
+        // 名前だけの識別キー
+        assert!(pattern_matches(Os::Linux, "name:foo", "name:foo", None));
 
-        let procs = [proc(
-            1,
-            "app.exe",
-            Some(r"C:\Program Files\App\1.2.4\app.exe"),
-        )];
+        let procs = [proc(1, "app.exe", Some(path))];
         let roots = Roots::new(Os::Windows, &[r"C:\Users\alice"], Some(r"C:\Windows"));
-        assert_eq!(
+        let left = |pattern: &str| {
             running(&procs, &[], &[pattern.to_string()], &roots)
                 .iter()
-                .count(),
-            0
-        );
+                .count()
+        };
+        assert_eq!(left(r"C:\Program Files\App\1.2.4\app.exe"), 0);
+        assert_eq!(left(r"C:\Program Files\App\1.2.3\app.exe"), 1);
     }
 
     #[test]
