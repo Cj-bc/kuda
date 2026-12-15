@@ -79,10 +79,15 @@ pub fn running(paths: &Paths, processes: &[ProcessInfo]) -> Vec<(u32, i64)> {
         if trusted {
             roots.push(root);
         } else if alive.is_some() && !is_stale(&entry) {
+            // 自分のパスが読めないときは確かめられないだけで、偽の記録とは限らない
+            let reason = if own_path.is_some() {
+                format!("PID {} is not kuda", root.0)
+            } else {
+                "cannot read the path of this kuda process to verify it".to_string()
+            };
             log::warn!(
-                "ignoring investigation record {}: PID {} is not kuda",
-                entry.path().display(),
-                root.0
+                "ignoring investigation record {}: {reason}",
+                entry.path().display()
             );
         } else if is_stale(&entry) {
             // 消せなくても、次の回にまた試す
