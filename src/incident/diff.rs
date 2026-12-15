@@ -257,11 +257,17 @@ pub(super) fn render_diff(last_good: Option<&KnownGood>, current: &Snapshot) -> 
             match old.get(path) {
                 None => added.push(format!("- {}: {}", code(path), literal(&value.shown))),
                 Some(previous) if previous.compared != value.compared => {
+                    // 表示が同じになるときは、違いが見えるよう JSON のまま出す
+                    let (before, after) = if previous.shown == value.shown {
+                        (&previous.compared, &value.compared)
+                    } else {
+                        (&previous.shown, &value.shown)
+                    };
                     changed.push(format!(
                         "- {}: {} ⇒ {}",
                         code(path),
-                        literal(&previous.shown),
-                        literal(&value.shown)
+                        literal(before),
+                        literal(after)
                     ));
                 }
                 Some(_) => {}
