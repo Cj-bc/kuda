@@ -39,8 +39,16 @@ fn identity(item: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// 平坦化した 1 つの値。比べるのは元の JSON で、表示の文字列では比べない。
+/// 表示では配列を ` → ` でつなぐので、`["/x/a", "/x/b"]` と `["/x/a → /x/b"]` が
+/// 同じ文字列になり、表示で比べると変化を見落とす
+struct Flat {
+    compared: String,
+    shown: String,
+}
+
 /// JSON をパスと値の組へ平坦化する
-fn flatten(path: &str, value: &Value, out: &mut BTreeMap<String, String>) {
+fn flatten(path: &str, value: &Value, out: &mut BTreeMap<String, Flat>) {
     match value {
         Value::Object(map) => {
             for (key, value) in map {
@@ -58,10 +66,18 @@ fn flatten(path: &str, value: &Value, out: &mut BTreeMap<String, String>) {
         // アドレス一覧や traceroute のホップは 1 つの値として並びごと比べる
         Value::Array(items) => {
             let joined: Vec<String> = items.iter().map(scalar).collect();
-            out.insert(path.to_string(), joined.join(" → "));
+            let flat = Flat {
+                compared: value.to_string(),
+                shown: joined.join(" → "),
+            };
+            out.insert(path.to_string(), flat);
         }
         other => {
-            out.insert(path.to_string(), scalar(other));
+            let flat = Flat {
+                compared: other.to_string(),
+                shown: scalar(other),
+            };
+            out.insert(path.to_string(), flat);
         }
     }
 }
@@ -193,7 +209,7 @@ fn code(text: &str) -> String {
     }
 }
 
-fn flat_data(name: &str, data: &Value) -> BTreeMap<String, String> {
+fn flat_data(name: &str, data: &Value) -> BTreeMap<String, Flat> {
     let mut flat = BTreeMap::new();
     flatten(name, data, &mut flat);
     flat
@@ -239,13 +255,13 @@ pub(super) fn render_diff(last_good: Option<&KnownGood>, current: &Snapshot) -> 
         let (old, new) = (flat_data(name, old), flat_data(name, new));
         for (path, value) in &new {
             match old.get(path) {
-                None => added.push(format!("- {}: {}", code(path), literal(value))),
-                Some(previous) if previous != value => {
+                None => added.push(format!("- {}: {}", code(path), literal(&value.shown))),
+                Some(previous) if previous.compared != value.compared => {
                     changed.push(format!(
                         "- {}: {} ⇒ {}",
                         code(path),
-                        literal(previous),
-                        literal(value)
+                        literal(&previous.shown),
+                        literal(&value.shown)
                     ));
                 }
                 Some(_) => {}
@@ -253,7 +269,7 @@ pub(super) fn render_diff(last_good: Option<&KnownGood>, current: &Snapshot) -> 
         }
         for (path, value) in &old {
             if !new.contains_key(path) {
-                removed.push(format!("- {}: {}", code(path), literal(value)));
+                removed.push(format!("- {}: {}", code(path), literal(&value.shown)));
             }
         }
     }
@@ -277,6 +293,20 @@ pub(super) fn render_diff(last_good: Option<&KnownGood>, current: &Snapshot) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 表示が同じになる配列どうしでも、中身が違えば違うものとして比べる
+    #[test]
+    fn arrays_are_compared_by_their_items() {
+        let split = flat_data("p", &serde_json::json!({ "owners": ["/x/a", "/x/b"] }));
+        let joined = flat_data("p", &serde_json::json!({ "owners": ["/x/a → /x/b"] }));
+        let (split, joined) = (&split["p.owners"], &joined["p.owners"]);
+        assert_eq!(split.shown, joined.shown);
+        assert_ne!(split.compared, joined.compared);
+        // null と文字列の "*" も、表示は同じだが別のもの
+        let null = flat_data("p", &serde_json::json!({ "v": null }));
+        let star = flat_data("p", &serde_json::json!({ "v": "*" }));
+        assert_ne!(null["p.v"].compared, star["p.v"].compared);
+    }
 
     /// 端末に出した識別キーから、元の識別キーに戻せる。普通のパスは変わらない
     #[test]
