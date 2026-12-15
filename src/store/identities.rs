@@ -171,7 +171,11 @@ impl Store {
         watch: &str,
         identities: &'a [String],
     ) -> Result<Vec<&'a str>> {
-        let tx = self.conn.transaction()?;
+        // 読んでから書くので、最初から書き込みのロックを取る。読むだけで始めると、その間に
+        // check が書き込んだとき、書き込みへ上げられずに失敗する（待ち合わせも効かない）
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut missing = Vec::new();
         let mut changed = Vec::new();
         for identity in identities {
