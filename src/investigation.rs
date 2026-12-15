@@ -105,19 +105,20 @@ fn is_kuda(own_path: Option<&str>, path: Option<&str>) -> bool {
         return false;
     };
     let (own, path) = (std::path::Path::new(own), std::path::Path::new(path));
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase());
-    let same_dir = match Os::current() {
+    let stem = path.file_stem().map(|s| s.to_string_lossy());
+    match Os::current() {
         // Windows のパスは大文字小文字を区別しない
         Os::Windows => {
             let lower =
                 |p: &std::path::Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
-            lower(own) == lower(path)
+            let stem = stem.map(|s| s.to_lowercase());
+            lower(own) == lower(path) && matches!(stem.as_deref(), Some("kuda" | "kudaw"))
         }
-        Os::Linux => own.parent() == path.parent(),
-    };
-    same_dir && matches!(stem.as_deref(), Some("kuda" | "kudaw"))
+        // Linux は区別する。`KUDA` は別のファイル
+        Os::Linux => {
+            own.parent() == path.parent() && matches!(stem.as_deref(), Some("kuda" | "kudaw"))
+        }
+    }
 }
 
 /// 調査は長くても数十分で終わる（バックエンドの制限時間）。それより十分古い記録は、
@@ -133,11 +134,24 @@ fn is_stale(entry: &std::fs::DirEntry) -> bool {
         .is_some_and(|age| age > STALE_AFTER)
 }
 
-/// プロセスの監視から除く根: kuda 自身と、実行中の調査プロセス。
+/// プロセスの監視から除く根: kuda 自身、実行中の調査プロセス、それに自分と同じ場所の
+/// kuda / kudaw で動いている他のプロセス（check と並行する `kuda snapshot` など）。
 /// 分類とスナップショットで同じ根を使わないと、事件の差分と分類が食い違う
 pub fn excluded_roots(paths: &Paths, processes: &[ProcessInfo]) -> Vec<(u32, i64)> {
     let mut roots: Vec<_> = known_set::own_root(processes).into_iter().collect();
     roots.extend(running(paths, processes));
+    let own_path = processes
+        .iter()
+        .find(|p| p.pid == std::process::id())
+        .and_then(|p| p.path.as_deref());
+    roots.extend(
+        processes
+            .iter()
+            .filter(|p| is_kuda(own_path, p.path.as_deref()))
+            .filter_map(|p| Some((p.pid, p.started?))),
+    );
+    roots.sort_unstable();
+    roots.dedup();
     roots
 }
 
@@ -207,7 +221,36 @@ mod tests {
         };
         std::fs::write(paths.data_dir.join(format!("{PREFIX}w")), "7 99").unwrap();
         let roots = excluded_roots(&paths, &[me(42), investigator]);
-        assert_eq!(roots, [(std::process::id(), 42), (7, 99)]);
+        let mut expected = vec![(std::process::id(), 42), (7, 99)];
+        expected.sort_unstable();
+        assert_eq!(roots, expected);
+    }
+
+    /// 記録の無い kuda のプロセス（並行する `kuda snapshot` など）も根になる。
+    /// 別の場所の kuda や、別の名前のプロセスはならない
+    #[test]
+    fn other_kuda_processes_are_excluded_roots() {
+        let (_dir, paths) = paths("siblings");
+        let other = |pid, path: &str| ProcessInfo {
+            pid,
+            started: Some(7),
+            path: Some(path.to_string()),
+            ..me(0)
+        };
+        let roots = excluded_roots(
+            &paths,
+            &[
+                me(42),
+                other(8, "/opt/kuda/kuda"),
+                other(9, "/tmp/kuda"),
+                other(10, "/opt/kuda/tool"),
+            ],
+        );
+        assert!(roots.contains(&(8, 7)), "{roots:?}");
+        assert!(
+            !roots.iter().any(|&(pid, _)| pid == 9 || pid == 10),
+            "{roots:?}"
+        );
     }
 
     /// 異常終了した調査の古い記録は消す。新しいものは、始まったばかりの調査かもしれないので残す
@@ -291,6 +334,11 @@ mod tests {
         assert!(!is_kuda(own, Some(r"C:\Program Files\Kuda\other.exe")));
         assert!(!is_kuda(own, None));
         assert!(is_kuda(Some("/opt/kuda/kuda"), Some("/opt/kuda/kudaw")));
+        // Linux では大文字小文字を区別する
+        assert_eq!(
+            is_kuda(Some("/opt/kuda/kuda"), Some("/opt/kuda/KUDA")),
+            Os::current() == Os::Windows
+        );
     }
 
     #[test]
