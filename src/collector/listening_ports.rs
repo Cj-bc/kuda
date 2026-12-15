@@ -68,8 +68,10 @@ pub fn collect(paths: &Paths) -> Result<Value> {
         &processes,
         &investigation::excluded_roots(paths, &processes),
     );
+    // 表を読んだ後、2 回目の列挙までに終わった kuda の子は、1 回目の列挙で除外対象と分かる
+    let excluded_before = excluded_pids(&before, &investigation::excluded_roots(paths, &before));
     let stable = stable_pids(&before, &processes);
-    let excluded = verified_excluded(&before, &stable, &excluded);
+    let excluded = verified_excluded(&before, &processes, &stable, &excluded, &excluded_before);
     let listeners = trusted_owners(listeners, &stable, &excluded);
     let identities = identities(Os::current(), &processes);
     Ok(render(&listeners, &identities, &imp::ephemeral_ports()))
@@ -100,16 +102,25 @@ fn stable_pids(before: &[ProcessInfo], after: &[ProcessInfo]) -> HashSet<u32> {
 /// 起動した子（traceroute など）は後者で、これを外すと kuda 自身のソケットが
 /// 持ち主不明の待ち受けとして残り、正常時の比較の基準にまで入ってしまう。
 /// 最初の列挙にいなかった PID は、表を読む前に終わった別のプロセスのものだった、
-/// ということもありうるが、それは最初の列挙の後に始まってすぐ終わったプロセスに限られる
+/// ということもありうるが、それは最初の列挙の後に始まってすぐ終わったプロセスに限られる。
+///
+/// 逆に、最初の列挙で除外対象（`excluded_before`）だったプロセスが 2 回目の列挙までに
+/// 終わったとき（短い子プロセスなど）も、その PID を除外対象として信じる。2 回目の列挙に
+/// その PID がいなければ、間に別のプロセスが使ったとしても、もう終わっている
 fn verified_excluded(
     before: &[ProcessInfo],
+    after: &[ProcessInfo],
     stable: &HashSet<u32>,
     excluded: &HashSet<u32>,
+    excluded_before: &HashSet<u32>,
 ) -> HashSet<u32> {
+    let started_later = |pid: &u32| !before.iter().any(|p| p.pid == *pid);
+    let ended = |pid: &u32| !after.iter().any(|p| p.pid == *pid);
     excluded
         .iter()
         .copied()
-        .filter(|pid| stable.contains(pid) || !before.iter().any(|p| p.pid == *pid))
+        .filter(|pid| stable.contains(pid) || started_later(pid))
+        .chain(excluded_before.iter().copied().filter(ended))
         .collect()
 }
 
@@ -648,7 +659,14 @@ mod tests {
         // 別のプロセスの PID を、除外対象が再利用したのかもしれない）
         let before = [process(101, "kuda", None), process(102, "old", None)];
         let stable = HashSet::from([101]);
-        let excluded = verified_excluded(&before, &stable, &HashSet::from([101, 102]));
+        let after = [process(101, "kuda", None), process(102, "new", None)];
+        let excluded = verified_excluded(
+            &before,
+            &after,
+            &stable,
+            &HashSet::from([101, 102]),
+            &HashSet::from([101]),
+        );
         assert_eq!(excluded, HashSet::from([101]));
         let kept = trusted_owners(
             vec![
@@ -669,12 +687,23 @@ mod tests {
     #[test]
     fn children_started_during_collection_are_excluded() {
         let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        let before = [process(100, "kuda", None)];
+        // 150 は 1 回目の列挙の後に始まった子。160 は 1 回目の列挙にいて、2 回目までに終わった子
+        let before = [process(100, "kuda", None), process(160, "child", None)];
+        let after = [process(100, "kuda", None), process(150, "child", None)];
         let stable = HashSet::from([100]);
-        let excluded = verified_excluded(&before, &stable, &HashSet::from([100, 150]));
-        assert_eq!(excluded, HashSet::from([100, 150]));
+        let excluded = verified_excluded(
+            &before,
+            &after,
+            &stable,
+            &HashSet::from([100, 150]),
+            &HashSet::from([100, 160]),
+        );
+        assert_eq!(excluded, HashSet::from([100, 150, 160]));
         let kept = trusted_owners(
-            vec![listener("udp", any, 33434, &[150])],
+            vec![
+                listener("udp", any, 33434, &[150]),
+                listener("udp", any, 33435, &[160]),
+            ],
             &stable,
             &excluded,
         );
