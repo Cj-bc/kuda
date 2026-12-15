@@ -77,10 +77,45 @@ mod imp {
         }
     }
 
+    /// 名前と親はスナップショットから、パスなどは後で開いたハンドルから取る。間に PID が
+    /// 再利用されると 2 つのプロセスが混ざり、名前とパスの食い違いが偽装に見える。
+    /// そこで、詳しく調べた後にもう一度スナップショットを取り、同じ PID・親・名前で
+    /// 載っていたものだけを残す（調べている間に終わったプロセスは、列挙の途中で
+    /// 終わったものと同じ扱い）。作成時刻を今の時刻と比べる方法は、時計が戻ると
+    /// 動いているプロセスまで消すので使わない。名前とパスの食い違いでも決めない
+    /// （実行ファイルの名前を変えたプロセスが、それだけで列挙から消える）
     pub fn enumerate() -> Result<Vec<ProcessInfo>> {
-        // スナップショットより後に作られたプロセスは、スナップショットに載ったものではない
-        // （後で開いたときに PID が再利用されていた）。比べられるよう、先に時刻を取る
-        let taken = now_filetime();
+        let first = snapshot()?;
+        let mut processes = Vec::new();
+        // 他のスレッドが引いている途中で panic しても、覚えた名前は使える
+        let mut accounts = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts = accounts.get_or_insert_with(Accounts::new);
+        for entry in &first {
+            processes.push(describe(entry, accounts));
+        }
+        let second: std::collections::HashSet<(u32, Option<u32>, String)> =
+            snapshot()?.iter().map(describe_entry).collect();
+        processes.retain(|p| second.contains(&(p.pid, p.ppid, p.name.clone())));
+        Ok(processes)
+    }
+
+    /// スナップショットの PID・親 PID・名前
+    fn describe_entry(entry: &PROCESSENTRY32W) -> (u32, Option<u32>, String) {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let pid = entry.th32ProcessID;
+        (
+            pid,
+            // PID 0（System Idle）は親を持たない
+            (pid != 0).then_some(entry.th32ParentProcessID),
+            String::from_utf16_lossy(&entry.szExeFile[..len]),
+        )
+    }
+
+    fn snapshot() -> Result<Vec<PROCESSENTRY32W>> {
         let snapshot = Handle(
             unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
                 .context("CreateToolhelp32Snapshot failed")?,
@@ -91,12 +126,9 @@ mod imp {
         };
         unsafe { Process32FirstW(snapshot.0, &mut entry) }.context("Process32FirstW failed")?;
 
-        let mut processes = Vec::new();
-        // 他のスレッドが引いている途中で panic しても、覚えた名前は使える
-        let mut accounts = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
-        let accounts = accounts.get_or_insert_with(Accounts::new);
+        let mut entries = Vec::new();
         loop {
-            processes.extend(describe(&entry, taken, accounts));
+            entries.push(entry);
             match unsafe { Process32NextW(snapshot.0, &mut entry) } {
                 Ok(()) => {}
                 Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
@@ -104,52 +136,21 @@ mod imp {
                 Err(error) => return Err(error).context("Process32NextW failed"),
             }
         }
-        Ok(processes)
+        Ok(entries)
     }
 
-    /// 今の時刻を FILETIME（1601-01-01 からの 100ns 単位）で
-    fn now_filetime() -> Option<i64> {
-        let since_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        let ticks = i64::try_from(since_unix.as_nanos() / 100).ok()?;
-        ticks.checked_add(FILETIME_UNIX_OFFSET_SECS * 10_000_000)
-    }
-
-    /// 1 件のプロセスを詳しく調べる。スナップショットの後に終わって PID が再利用されていたら
-    /// None（列挙の途中で終わったプロセスと同じ扱い）
-    fn describe(
-        entry: &PROCESSENTRY32W,
-        taken: Option<i64>,
-        accounts: &mut Accounts,
-    ) -> Option<ProcessInfo> {
-        let len = entry
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        let pid = entry.th32ProcessID;
-        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+    /// 1 件のプロセスを詳しく調べる
+    fn describe(entry: &PROCESSENTRY32W, accounts: &mut Accounts) -> ProcessInfo {
+        let (pid, ppid, name) = describe_entry(entry);
         // 開けないプロセス（保護プロセスなど）は path / user / started を諦める
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
             .ok()
             .map(Handle);
-        // 名前と親はスナップショットから、パスなどは後で開いたハンドルから取る。間に PID が
-        // 再利用されると 2 つのプロセスが混ざり、名前とパスの食い違いが偽装に見える。
-        // 開いたプロセスがスナップショットより後に作られていれば、別のプロセス。
-        // 名前とパスの食い違いでは決めない。実行ファイルの名前を変えたプロセスが、
-        // それだけで列挙から消えてしまう
         let created = handle.as_ref().and_then(|h| creation_time(h.0));
-        if let (Some(created), Some(taken)) = (created, taken)
-            && created > taken
-        {
-            return None;
-        }
         let path = handle.as_ref().and_then(|h| image_path(h.0));
-        Some(ProcessInfo {
+        ProcessInfo {
             pid,
-            // PID 0（System Idle）は親を持たない
-            ppid: (pid != 0).then_some(entry.th32ParentProcessID),
+            ppid,
             name,
             path,
             user: handle.as_ref().and_then(|h| user(h.0, accounts)),
@@ -157,7 +158,7 @@ mod imp {
             started_at: created.map(|ticks| ticks / 10_000_000 - FILETIME_UNIX_OFFSET_SECS),
             kernel_thread: false,
             deleted: false,
-        })
+        }
     }
 
     fn image_path(process: HANDLE) -> Option<String> {
