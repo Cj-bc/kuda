@@ -314,6 +314,14 @@ mod tests {
         assert_ne!(null["p.v"].compared, star["p.v"].compared);
     }
 
+    /// 表示が同じになる変化は、違いが見えるよう JSON のまま出す
+    #[test]
+    fn changes_with_the_same_display_show_json() {
+        let last = known_good(&snapshot(serde_json::json!({ "v": null })));
+        let diff = render_diff(Some(&last), &snapshot(serde_json::json!({ "v": "*" })));
+        assert!(diff.contains(r#"`routes.v`: null ⇒ "*""#), "{diff}");
+    }
+
     /// 端末に出した識別キーから、元の識別キーに戻せる。普通のパスは変わらない
     #[test]
     fn listed_identities_round_trip() {
