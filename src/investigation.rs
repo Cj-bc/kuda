@@ -105,18 +105,20 @@ fn is_kuda(own_path: Option<&str>, path: Option<&str>) -> bool {
         return false;
     };
     let (own, path) = (std::path::Path::new(own), std::path::Path::new(path));
-    let stem = path.file_stem().map(|s| s.to_string_lossy());
+    // 拡張子まで含めて比べる。`kuda.sh` や `kuda.scr` を kuda とみなすと、同じ場所に
+    // 置いたそれらのプロセスツリーが監視から消える
+    let file = path.file_name().map(|s| s.to_string_lossy());
     match Os::current() {
         // Windows のパスは大文字小文字を区別しない
         Os::Windows => {
             let lower =
                 |p: &std::path::Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
-            let stem = stem.map(|s| s.to_lowercase());
-            lower(own) == lower(path) && matches!(stem.as_deref(), Some("kuda" | "kudaw"))
+            let file = file.map(|s| s.to_lowercase());
+            lower(own) == lower(path) && matches!(file.as_deref(), Some("kuda.exe" | "kudaw.exe"))
         }
         // Linux は区別する。`KUDA` は別のファイル
         Os::Linux => {
-            own.parent() == path.parent() && matches!(stem.as_deref(), Some("kuda" | "kudaw"))
+            own.parent() == path.parent() && matches!(file.as_deref(), Some("kuda" | "kudaw"))
         }
     }
 }
@@ -165,6 +167,16 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
 
+    /// kuda の実行ファイルのパス。Windows では拡張子まで含めて比べるので .exe を付ける
+    fn bin(name: &str) -> String {
+        let ext = if Os::current() == Os::Windows {
+            ".exe"
+        } else {
+            ""
+        };
+        format!("/opt/kuda/{name}{ext}")
+    }
+
     /// 記録ファイルは data_dir に置かれるので、そこだけ用意する。
     /// 一時ディレクトリは Paths より長く生かす（返り値を `_dir` に受ける）
     fn paths(name: &str) -> (TempDir, Paths) {
@@ -179,7 +191,7 @@ mod tests {
             pid: std::process::id(),
             ppid: None,
             name: "kuda".to_string(),
-            path: Some("/opt/kuda/kuda".to_string()),
+            path: Some(bin("kuda")),
             user: None,
             started: Some(started),
             started_at: None,
@@ -241,7 +253,7 @@ mod tests {
             &paths,
             &[
                 me(42),
-                other(8, "/opt/kuda/kuda"),
+                other(8, &bin("kuda")),
                 other(9, "/tmp/kuda"),
                 other(10, "/opt/kuda/tool"),
             ],
@@ -303,13 +315,13 @@ mod tests {
             ..me(0)
         };
         let check = |path: &str| running(&paths, &[me(42), process(path)]);
-        assert_eq!(check("/opt/kuda/kudaw"), [(7, 99)]);
+        assert_eq!(check(&bin("kudaw")), [(7, 99)]);
         assert!(check("/tmp/evil").is_empty());
         assert!(check("/tmp/kuda").is_empty());
         // 自分のパスが分からなければ確かめられない
         let mut unknown = me(42);
         unknown.path = None;
-        assert!(running(&paths, &[unknown, process("/opt/kuda/kuda")]).is_empty());
+        assert!(running(&paths, &[unknown, process(&bin("kuda"))]).is_empty());
 
         // 古くなれば、生きていても kuda でないプロセスの記録は消す（毎回の警告を止める）
         let record = paths.data_dir.join(format!("{PREFIX}w-7"));
@@ -332,11 +344,14 @@ mod tests {
             Os::current() == Os::Windows
         );
         assert!(!is_kuda(own, Some(r"C:\Program Files\Kuda\other.exe")));
+        // 拡張子が違えば kuda ではない
+        assert!(!is_kuda(own, Some(r"C:\Program Files\Kuda\kuda.scr")));
+        assert!(!is_kuda(Some(&bin("kuda")), Some("/opt/kuda/kuda.sh")));
         assert!(!is_kuda(own, None));
-        assert!(is_kuda(Some("/opt/kuda/kuda"), Some("/opt/kuda/kudaw")));
+        assert!(is_kuda(Some(&bin("kuda")), Some(&bin("kudaw"))));
         // Linux では大文字小文字を区別する
         assert_eq!(
-            is_kuda(Some("/opt/kuda/kuda"), Some("/opt/kuda/KUDA")),
+            is_kuda(Some(&bin("kuda")), Some(&bin("KUDA"))),
             Os::current() == Os::Windows
         );
     }
