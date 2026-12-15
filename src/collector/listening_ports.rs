@@ -68,7 +68,9 @@ pub fn collect(paths: &Paths) -> Result<Value> {
         &processes,
         &investigation::excluded_roots(paths, &processes),
     );
-    let listeners = trusted_owners(listeners, &stable_pids(&before, &processes), &excluded);
+    let stable = stable_pids(&before, &processes);
+    let excluded = verified_excluded(&before, &stable, &excluded);
+    let listeners = trusted_owners(listeners, &stable, &excluded);
     let identities = identities(Os::current(), &processes);
     Ok(render(&listeners, &identities, &imp::ephemeral_ports()))
 }
@@ -92,10 +94,29 @@ fn stable_pids(before: &[ProcessInfo], after: &[ProcessInfo]) -> HashSet<u32> {
         .collect()
 }
 
+/// 除外対象（kuda 自身と調査、と子孫）のうち、表の持ち主として信じてよいもの。
+/// 前後の列挙で同じプロセスと確かめられたもの（`stable`）に加え、最初の列挙の後に
+/// 始まったもの（最初の列挙にその PID がいない）も含める。並行して走る collector が
+/// 起動した子（traceroute など）は後者で、これを外すと kuda 自身のソケットが
+/// 持ち主不明の待ち受けとして残り、正常時の比較の基準にまで入ってしまう。
+/// 最初の列挙にいなかった PID は、表を読む前に終わった別のプロセスのものだった、
+/// ということもありうるが、それは最初の列挙の後に始まってすぐ終わったプロセスに限られる
+fn verified_excluded(
+    before: &[ProcessInfo],
+    stable: &HashSet<u32>,
+    excluded: &HashSet<u32>,
+) -> HashSet<u32> {
+    excluded
+        .iter()
+        .copied()
+        .filter(|pid| stable.contains(pid) || !before.iter().any(|p| p.pid == *pid))
+        .collect()
+}
+
 /// 持ち主のうち、表を読む前後で同じプロセスだと確かめられ（`stable`）、除外対象でない
 /// ものだけを残す。持ち主が全員外れた待ち受けは、持ち主の分からないものとして残す。
 ///
-/// 待ち受けを丸ごと除くのは、持ち主が全員、確かめられた除外対象（kuda 自身と調査）の
+/// 待ち受けを丸ごと除くのは、持ち主が全員、信じてよい除外対象（`verified_excluded`）の
 /// ときだけ。確かめられない持ち主は、終わった後に PID が除外対象に再利用されたのかも
 /// しれず、逆に除外対象と共有していた別のプロセスかもしれない。どちらでも、生きている
 /// 待ち受けを消さないよう、除外にも持ち主にも使わない。
@@ -109,10 +130,8 @@ fn trusted_owners(
     listeners
         .into_iter()
         .filter_map(|mut l| {
-            let only_excluded = !l.pids.is_empty()
-                && l.pids
-                    .iter()
-                    .all(|pid| stable.contains(pid) && excluded.contains(pid));
+            let only_excluded =
+                !l.pids.is_empty() && l.pids.iter().all(|pid| excluded.contains(pid));
             if only_excluded {
                 return None;
             }
@@ -625,10 +644,12 @@ mod tests {
     #[test]
     fn unverified_owners_never_remove_a_listener() {
         let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        let excluded = HashSet::from([101, 102]);
-        // 101 は確かめられた除外対象。55 と 102 は確かめられない（102 は終わった持ち主の
-        // PID を、除外対象が再利用したのかもしれない）
+        // 101 は確かめられた除外対象。55 と 102 は確かめられない（102 は最初の列挙にいた
+        // 別のプロセスの PID を、除外対象が再利用したのかもしれない）
+        let before = [process(101, "kuda", None), process(102, "old", None)];
         let stable = HashSet::from([101]);
+        let excluded = verified_excluded(&before, &stable, &HashSet::from([101, 102]));
+        assert_eq!(excluded, HashSet::from([101]));
         let kept = trusted_owners(
             vec![
                 listener("tcp", any, 9000, &[101, 55]),
@@ -641,6 +662,23 @@ mod tests {
         let ports: Vec<u16> = kept.iter().map(|l| l.port).collect();
         assert_eq!(ports, [9000, 9001]);
         assert!(kept.iter().all(|l| l.pids.is_empty()));
+    }
+
+    /// 最初の列挙の後に kuda が起動した子（並行する collector の traceroute など）の
+    /// 待ち受けは、持ち主不明として残さずに除く
+    #[test]
+    fn children_started_during_collection_are_excluded() {
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let before = [process(100, "kuda", None)];
+        let stable = HashSet::from([100]);
+        let excluded = verified_excluded(&before, &stable, &HashSet::from([100, 150]));
+        assert_eq!(excluded, HashSet::from([100, 150]));
+        let kept = trusted_owners(
+            vec![listener("udp", any, 33434, &[150])],
+            &stable,
+            &excluded,
+        );
+        assert!(kept.is_empty());
     }
 
     /// リンクローカルの同じアドレスでも、インターフェースが違えば別の待ち受け
