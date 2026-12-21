@@ -341,11 +341,15 @@ pub fn diagnose(config: &Config, paths: &Paths, options: DiagnoseOptions) -> Res
         println!("an investigation for {} is already running", watch.name);
         return Ok(());
     }
+    let mascot = crate::mascot::show(config.general.gui, &watch.name);
     let notify = options.notify && config.general.notify;
     if notify {
         notify::send(&Event::Started { watch: &watch.name });
     }
     let result = diagnosis::investigate(config, paths, diagnose, &incident, override_kind);
+    if let Some(window) = mascot {
+        window.finish(result.is_ok());
+    }
     if notify {
         let failed_report = diagnosis::report_path(paths, &incident).ok();
         notify::send(&match &result {

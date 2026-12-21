@@ -48,7 +48,7 @@ impl Home {
         let claude = write_fake_claude(&dir, RESULT_JSON);
         let config = format!(
             // テストのたびにデスクトップ通知が出ないようにする
-            "[general]\nnotify = false\n\n[backends.claude_code]\ncommand = '{}'\n\n{watch_body}",
+            "[general]\nnotify = false\ngui = false\n\n[backends.claude_code]\ncommand = '{}'\n\n{watch_body}",
             claude.display()
         );
         std::fs::write(dir.join("config.toml"), config).unwrap();
@@ -347,4 +347,49 @@ fn existing_incident_can_be_investigated_again() {
     let report = home.wait_for_report().expect("no report was written");
     let text = std::fs::read_to_string(report).unwrap();
     assert!(text.contains("fake-report-body"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnosis_window_gets_watch_and_result_without_notifications() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new("gui", &failing_watch(closed_port(), 2));
+    let config = home.dir.join("config.toml");
+    let original = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, original.replace("gui = false", "gui = true")).unwrap();
+
+    // Python や画面が無い CI でも、表示プロセスとのやり取りを確認する。
+    let helper = home.dir.join("python3");
+    std::fs::write(
+        &helper,
+        r#"#!/bin/sh
+result=$(cat)
+echo "$KUDA_WATCH $result" > "$KUDA_HOME/window"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kuda"))
+        .args(["diagnose", "--watch", "test-unreachable"])
+        .env("KUDA_HOME", &home.dir)
+        .env("DISPLAY", ":99")
+        .env(
+            "PATH",
+            format!("{}:{}", home.dir.display(), std::env::var("PATH").unwrap()),
+        )
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(message) = std::fs::read_to_string(home.dir.join("window"))
+            && !message.is_empty()
+        {
+            assert_eq!(message.trim(), "test-unreachable 1");
+            break;
+        }
+        assert!(Instant::now() < deadline, "window did not receive result");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

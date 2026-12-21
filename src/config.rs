@@ -29,6 +29,8 @@ pub struct General {
     pub incident_retention_days: u32,
     /// 自動で始めた調査の開始と終了をデスクトップ通知で知らせる
     pub notify: bool,
+    /// 手動・自動の診断中に管狐のウィンドウを表示する
+    pub gui: bool,
 }
 
 impl Default for General {
@@ -38,6 +40,7 @@ impl Default for General {
             log_retention_days: 14,
             incident_retention_days: 30,
             notify: true,
+            gui: true,
         }
     }
 }
@@ -456,6 +459,7 @@ mod tests {
         assert_eq!(watch.baseline.min_samples, 30);
         assert!(watch.trigger.is_none());
         assert_eq!(config.general.log_retention_days, 14);
+        assert!(config.general.gui);
     }
 
     #[test]

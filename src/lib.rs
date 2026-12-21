@@ -15,6 +15,7 @@ mod diagnosis;
 mod incident;
 mod lock;
 mod logging;
+mod mascot;
 mod notify;
 mod paths;
 mod probe;
