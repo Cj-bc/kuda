@@ -107,6 +107,8 @@ fn systemd_run_args(watch: &str, env: impl Fn(&str) -> Option<String>) -> Vec<St
     ];
     for key in [
         "PATH",
+        "DISPLAY",
+        "XAUTHORITY",
         "KUDA_HOME",
         "XDG_CONFIG_HOME",
         "XDG_STATE_HOME",

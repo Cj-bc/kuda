@@ -81,7 +81,7 @@ Windows向けには2つのバイナリを作ります。中身は同じで、サ
 | バイナリ | サブシステム | 用途 |
 | --- | --- | --- |
 | `kuda.exe` | コンソール | 手動の実行。PowerShell などから普通に使える |
-| `kudaw.exe` | GUI | タスクスケジューラからの起動。窓を出さない |
+| `kudaw.exe` | GUI | タスクスケジューラからの起動。コンソール窓を出さない |
 
 `kudaw` は `src/bin/kudaw.rs` の先頭で、次の属性によりGUIサブシステムにしています。
 
@@ -320,6 +320,7 @@ cp -rn --no-preserve=mode result/share/kuda/prompts/. "$CONF/prompts/"
 log_level = "info"
 log_retention_days = 14
 notify = true                  # 自動で始めた調査の開始と終了をデスクトップ通知で知らせる
+gui = true                     # 手動・自動の診断中に管狐を表示する
 
 # --- LLMバックエンド ---
 [backends.claude_code]
@@ -623,6 +624,15 @@ sysctl net.ipv4.ping_group_range
 - **レポート**: `reports/<watch名>/<日時>.md`。使ったバックエンド、所要時間、実行したコマンドも記録されます
 - **事件ディレクトリ**: `incidents/` の中身はレポートの根拠です。既定で30日分を残します
 - **ログ**: `logs/kuda-<日付>.log`
+
+### 診断ウィンドウ
+
+手動の `kuda diagnose` と異常検知後の自動診断では、3D の管狐が歩き回り、watch 名と診断状況を表示します。診断が終わると成功・失敗を約3秒間表示して閉じます。途中で閉じても診断は続きます。通常の監視、`--dry-run`、同じ watch の診断中にスキップした場合は表示しません。
+
+表示を止めるには `[general]` に `gui = false` を設定します。`notify` とは独立しています。表示できない環境でも診断は実行します。
+
+- Windows は付属の Windows PowerShell 5.1 と WPF を使います。背景が透過した枠なしのウィンドウが、メイン画面の作業領域の下部を往復します。最前面に表示されますが、クリックは背後のアプリに届きます。自動診断の画面を見るには、タスクを「ユーザーがログオンしているときのみ実行する」にしてください。
+- Linux では通常のウィンドウ内を管狐が往復します。X11 または XWayland と Tkinter が必要です。Ubuntu では `sudo apt install python3-tk fonts-noto-cjk` で導入できます。対応する日本語フォントが見つからない場合は英語で状態を表示します。
 
 ### 通知
 
